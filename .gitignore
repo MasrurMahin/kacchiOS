@@ -1,0 +1,11 @@
+# build artifacts
+src/*.o
+src/kernel.elf
+
+# generated documentation data (built by diy/build.ts)
+diy/assets/data.js
+diy/assets/live.js
+
+# editor / OS noise
+.DS_Store
+.claude/
