@@ -1,6 +1,7 @@
 /* serial.c - Serial port driver (COM1) */
 #include "serial.h"
 #include "io.h"
+#include "interrupt.h"
 
 #define COM1 0x3F8   /* I/O port base address for COM1 */
 
@@ -29,7 +30,7 @@ void serial_init(void) {
     outb(COM1 + 1, 0x00);    /* Divisor high byte */
     outb(COM1 + 3, 0x03);    /* 8 bits, no parity, 1 stop bit */
     outb(COM1 + 2, 0xC7);    /* Enable FIFO, clear, 14-byte threshold */
-    outb(COM1 + 4, 0x0B);    /* IRQs enabled, RTS/DSR set */
+    outb(COM1 + 4, 0x0B);    /* DTR, RTS and OUT2 (OUT2 lets the UART raise IRQ4) */
 }
 
 static int is_transmit_empty(void) {
@@ -57,4 +58,78 @@ static int serial_received(void) {
 char serial_getc(void) {
     while (!serial_received());
     return inb(COM1);
+}
+
+/* ------------------------------------------------------------------ */
+/* kprintf                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef __builtin_va_list va_list;
+#define va_start(ap, last) __builtin_va_start(ap, last)
+#define va_arg(ap, type)   __builtin_va_arg(ap, type)
+#define va_end(ap)         __builtin_va_end(ap)
+
+static void put_padded(const char* s, int width, int left, char pad) {
+    int len = 0;
+    while (s[len]) len++;
+    if (!left) for (int i = len; i < width; i++) serial_putc(pad);
+    serial_puts(s);
+    if (left) for (int i = len; i < width; i++) serial_putc(' ');
+}
+
+/* Write value in the given base into buf (big enough for 32-bit + sign) */
+static void utoa(uint32_t value, uint32_t base, int negative, char* buf) {
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value);
+    if (negative) tmp[n++] = '-';
+    while (n) *buf++ = tmp[--n];
+    *buf = '\0';
+}
+
+void kprintf(const char* fmt, ...) {
+    char num[16];
+    va_list ap;
+    /* Print the whole line with interrupts off so processes never interleave */
+    uint32_t flags = irq_save();
+    va_start(ap, fmt);
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') {
+            serial_putc(*fmt);
+            continue;
+        }
+        fmt++;
+        int left = 0, width = 0;
+        char pad = ' ';
+        if (*fmt == '-') { left = 1; fmt++; }
+        if (*fmt == '0') { pad = '0'; fmt++; }
+        while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+        switch (*fmt) {
+        case 'd': {
+            int v = va_arg(ap, int);
+            if (v < 0 && pad == '0') {          /* "-0005": sign before the zeros */
+                serial_putc('-');
+                utoa((uint32_t)(-(v + 1)) + 1, 10, 0, num);
+                put_padded(num, width > 0 ? width - 1 : 0, left, pad);
+            } else {
+                utoa(v < 0 ? (uint32_t)(-(v + 1)) + 1 : (uint32_t)v, 10, v < 0, num);
+                put_padded(num, width, left, pad);
+            }
+            break;
+        }
+        case 'u': utoa(va_arg(ap, uint32_t), 10, 0, num); put_padded(num, width, left, pad); break;
+        case 'x': utoa(va_arg(ap, uint32_t), 16, 0, num); put_padded(num, width, left, pad); break;
+        case 'p': serial_puts("0x"); utoa(va_arg(ap, uint32_t), 16, 0, num); put_padded(num, 8, 0, '0'); break;
+        case 's': { const char* s = va_arg(ap, const char*); put_padded(s ? s : "(null)", width, left, ' '); break; }
+        case 'c': serial_putc((char)va_arg(ap, int)); break;
+        case '%': serial_putc('%'); break;
+        case '\0': fmt--; break;   /* lone '%' at end of string */
+        default: serial_putc('%'); serial_putc(*fmt); break;
+        }
+    }
+    va_end(ap);
+    irq_restore(flags);
 }
