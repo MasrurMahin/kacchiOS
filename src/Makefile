@@ -18,7 +18,7 @@ LDFLAGS = -m elf_i386
 
 OBJS = boot.o kernel.o serial.o \
        string.o interrupt.o isr.o \
-       memory.o process.o
+       memory.o process.o ctxsw.o
 
 all: kernel.elf
 
