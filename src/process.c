@@ -1,4 +1,6 @@
 #include "process.h"
+#include "memory.h"
+#include "scheduler.h"
 #include "interrupt.h"
 #include "serial.h"
 #include "string.h"
@@ -42,6 +44,85 @@ void process_init(void) {
     current = null;
 }
 
+static void proc_bootstrap(void) {
+    irq_enable();
+    current->entry(current->arg);
+    process_exit();
+}
+int process_create(const char* name, proc_entry_t entry, void* arg, int prio, size_t stack_size) {
+    if (!entry || prio < PRIO_MIN + 1 || prio > PRIO_MAX) return SYSERR;
+    if (stack_size == 0) stack_size = DEFAULT_STACK_SIZE;
+    uint32_t flags = irq_save();
+    process_reap();
+    pcb_t* p = NULL;
+    for (int i = 1; i < NPROC; i++) {
+        if (proctab[i].state == PR_FREE) { p = &proctab[i]; break; }
+    }
+    uint8_t* stack = p ? stack_alloc(stack_size) : NULL;
+    if (!stack) {
+        irq_restore(flags);
+        return SYSERR;
+    }
+    int pid = p->pid;
+    memset(p, 0, sizeof(*p));
+    p->pid = pid;
+    p->state = PR_FREE;
+    strncpy_safe(p->name, name, PNAME_LEN);
+    p->entry = entry;
+    p->arg = arg;
+    p->base_prio = p->prio = prio;
+    p->stack_base = stack;
+    p->stack_size = STACK_ROUND(stack_size);
+    *(uint32_t*)stack = STACK_CANARY;
+    uint32_t* sp = (uint32_t*)(stack + p->stack_size);
+    *--sp = 0;
+    *--sp = (uint32_t)proc_bootstrap;
+    *--sp = 0;
+    *--sp = 0;
+    *--sp = 0;
+    *--sp = 0;
+    *--sp = 0x002;
+    p->sp = sp;
+    process_set_state(p, PR_READY);
+    sched_check_preempt();
+    irq_restore(flags);
+    return pid;
+}
+void process_exit(void) {
+    irq_save();
+    process_set_state(current, PR_TERMINATED);
+    resched();
+    for (;;) __asm__ volatile ("hlt");
+}
+int process_kill(int pid) {
+    if (pid <= 0 || pid >= NPROC) return SYSERR;
+    uint32_t flags = irq_save();
+    pcb_t* p = &proctab[pid];
+    if (p->state == PR_FREE || p->state == PR_TERMINATED) {
+        irq_restore(flags);
+        return SYSERR;
+    }
+    if (p == current) process_exit();
+    process_set_state(p, PR_TERMINATED);
+    irq_restore(flags);
+    return OK;
+}
+int process_reap(void) {
+    int reaped = 0;
+    uint32_t flags = irq_save();
+    for (int i = 1; i < NPROC; i++) {
+        pcb_t* p = &proctab[i];
+        if (p->state != PR_TERMINATED) continue;
+        kfree_all(p->pid);
+        stack_free(p->stack_base);
+        p->stack_base = NULL;
+        p->msg_count = 0;
+        process_set_state(p, PR_FREE);
+        reaped++;
+    }
+    irq_restore(flags);
+    return reaped;
+}
 int getpid(void) {
     return current->pid;
 }
