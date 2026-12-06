@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>scheduler — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/scheduler.c: scheduler</h1>
+<p class="tagline">Preemptive priority scheduling with round robin among equals, a configurable time quantum, aging against starvation, and sleeping by timer ticks.</p>
+
+<aside class="infobox" data-file="src/scheduler.c" data-title="scheduler" data-context="sched_tick from the timer IRQ (interrupt.c); resched from process.c, serial.c and interrupt.c; the shell's quantum, aging and stats commands">
+  <span data-row="Header"><a href="source.html#src/scheduler.h"><code>src/scheduler.h</code></a> (constants, prototypes, <code>ctxsw</code>)</span>
+  <span data-row="Policy">highest effective priority first; round robin among equals; aging</span>
+  <span data-row="Defaults">quantum 5 ticks (50 ms), aging on, +1 every 10 READY ticks, cap 30</span>
+  <span data-row="Tests"><a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a> (aging order, <code>quantum 3</code>)</span>
+  <span data-row="Live">JavaScript model on this page (not the compiled C)</span>
+</aside>
+
+<p class="lead">The scheduler decides which process owns the one CPU. All of its decisions happen in one function, <a data-ref="src/scheduler.c#resched"></a>, which picks the best READY process with <a data-ref="src/scheduler.c#pick_next"></a> and, if that is a different process, hands the CPU over with the assembly routine <a data-ref="src/ctxsw.S#ctxsw"></a>. The timer interrupt calls <a data-ref="src/scheduler.c#sched_tick"></a> 100 times a second; that is what makes the scheduler <em>preemptive</em>: a process that never gives up the CPU still loses it when its time slice runs out or when someone more important becomes READY.</p>
+
+<p class="hatnote">The switch itself (registers and stacks) is on <a href="ctxsw.html">src/ctxsw.S: context switch</a>. Process states and the process table are on <a href="process.html">process manager</a>. A register-level trace of one tick is on <a href="life-of-a-tick.html">Life of a timer tick</a>.</p>
+
+<h2 id="policy">The policy</h2>
+<p>The file starts with the four rules it implements. Everything below is how the code makes each rule true.</p>
+<pre data-src="src/scheduler.c#L1-L15" data-caption="The policy, as stated in the file header"></pre>
+<ol>
+  <li><b>Highest priority first.</b> <a data-ref="src/scheduler.c#pick_next"></a> returns the READY process with the largest <code>prio</code>. Larger numbers mean more important: the shell has <a data-ref="src/process.h#PRIO_MAX"></a> (31), the null process <a data-ref="src/process.h#PRIO_MIN"></a> (0).</li>
+  <li><b>Round robin among equals.</b> The scan starts after the current process, so ties go to the next pid in circular order; the quantum bounds how long each turn lasts.</li>
+  <li><b>Aging.</b> <a data-ref="src/scheduler.c#sched_tick"></a> raises the effective priority of every READY process (except pid 0) by <a data-ref="src/scheduler.h#AGING_STEP"></a> every <a data-ref="src/scheduler.h#AGING_INTERVAL"></a> ticks, up to <a data-ref="src/scheduler.h#AGING_CAP"></a>. The raised priority only counts at the next scheduling decision (the end of the running process's quantum, or when it blocks, sleeps or exits): aging never interrupts a quantum by itself. <a data-ref="src/scheduler.c#resched"></a> resets the priority to <code>base_prio</code> when the process is dispatched.</li>
+  <li><b>The null process runs last.</b> It has priority 0, is never aged, and every other process has priority 1 or more (<a data-ref="src/process.c#process_create"></a> rejects 0), so pid 0 wins only when nothing else is READY.</li>
+</ol>
+
+<h3>Two priorities per process</h3>
+<p>Each <a data-ref="src/process.h#pcb_t"></a> has <code>base_prio</code>, the priority it was created with (or set with <code>prio &lt;pid&gt; &lt;n&gt;</code>, see <a data-ref="src/process.c#process_set_priority"></a>), and <code>prio</code>, the <em>effective</em> priority that the scheduler compares. They differ only while aging has lifted a waiting process. <code>wait_ticks</code> counts READY ticks since the last aging step; <code>sleep_ticks</code> counts down while SLEEPING; <code>cpu_ticks</code> counts ticks spent running.</p>
+
+<h3>Constants and state</h3>
+<pre data-src="src/scheduler.h#L7-L10" data-caption="<code>src/scheduler.h</code>: the tunable constants"></pre>
+<table>
+  <thead><tr><th>Variable</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><a data-ref="src/scheduler.c#quantum"></a></td><td>Length of a time slice in ticks. Starts at <a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a> (5 ticks = 50 ms); the <code>quantum</code> command changes it.</td></tr>
+    <tr><td><a data-ref="src/scheduler.c#quantum_left"></a></td><td>Ticks left in the <em>current</em> process's slice. There is one counter, not one per process: it is refilled every time a process is dispatched.</td></tr>
+    <tr><td><a data-ref="src/scheduler.c#aging_enabled"></a></td><td>1 or 0, toggled by <code>aging on|off</code>.</td></tr>
+    <tr><td><a data-ref="src/scheduler.c#ticks"></a></td><td>Timer ticks since boot. <code>volatile</code> because <code>demo_low</code> and others read it in a loop while the interrupt handler changes it.</td></tr>
+    <tr><td><a data-ref="src/scheduler.c#switches"></a></td><td>Number of real context switches (only counted when the next process differs from the old one).</td></tr>
+  </tbody>
+</table>
+<p><a data-ref="src/scheduler.c#scheduler_init"></a> fills <code>quantum_left</code> and prints the boot line <code>[sched] priority + round robin, quantum 5 ticks (50 ms), aging on</code>.</p>
+
+<h2 id="pick-next">pick_next: choosing the winner</h2>
+<pre data-src="src/scheduler.c#pick_next"></pre>
+<p>The loop visits all <a data-ref="src/process.h#NPROC"></a> (16) table slots exactly once, starting at <code>after + 1</code> and wrapping around with <code>% NPROC</code>, so the slot <code>after</code> itself is visited last. Only READY processes count. The comparison is a strict <code>&gt;</code>: a later process with the <em>same</em> priority does not replace the best so far. Together, these two details produce round robin without any queue:</p>
+<ul>
+  <li>Say pids 2, 3 and 4 all have priority 10 and pid 3 is running. <code>pick_next(3)</code> visits 4, 5, …, 15, 0, 1, 2, 3. Pid 4 is the first priority-10 process it meets, and pids 2 and 3 cannot replace it (not strictly greater), so pid 4 wins.</li>
+  <li>Next time <code>pick_next(4)</code> starts at 5 and wraps, finding 2 first. Then <code>pick_next(2)</code> finds 3. The turn order is 2, 3, 4, 2, 3, 4, …</li>
+</ul>
+<p>The current process is never READY while it runs (its state is <code>CURRENT</code>), so <code>pick_next</code> returns "the best <em>other</em> process", or <code>NULL</code> if nobody else is READY. The scan costs 16 comparisons no matter how many processes exist, which is cheaper than maintaining sorted ready queues at this table size.</p>
+
+<div class="callout why"><b>Why not a ready queue?</b><p>XINU and most textbook kernels keep READY processes in a priority-ordered list. With only 16 slots a full scan is a few dozen instructions, needs no insert/remove code in every state change, and cannot get out of sync with the <code>state</code> field. The circular start point gives the same fairness a FIFO queue would give among equals.</p></div>
+
+<h2 id="resched">resched: the only place a switch is decided</h2>
+<pre data-src="src/scheduler.c#resched"></pre>
+<p><code>resched</code> is called in two different situations, told apart by the old process's state.</p>
+
+<h3>Branch 1: the old process is still CURRENT</h3>
+<p>Nothing forced it off the CPU; the caller only asks "should someone else run now?" This is the case for a used-up quantum (from <a data-ref="src/scheduler.c#sched_tick"></a>), for <a data-ref="src/scheduler.c#yield"></a>, and for <a data-ref="src/scheduler.c#sched_check_preempt"></a>. The old process keeps the CPU if there is no other READY process or if the best one has a <em>lower</em> priority (<code>next-&gt;prio &lt; old-&gt;prio</code>). In that case the quantum is refilled and <code>resched</code> returns at once, without a switch. If the best one has an equal or higher priority, the old process is put back to READY with <code>wait_ticks = 0</code>, so its aging starts from zero.</p>
+<p>Note the asymmetry: <em>equal</em> priority is enough to take the CPU here. That is rule 2: when the quantum ends, an equal-priority process gets its turn.</p>
+
+<h3>Branch 2: the old process already left CURRENT</h3>
+<p>The caller has already changed the old process's state, so it <em>must</em> give up the CPU:</p>
+<table>
+  <thead><tr><th>Caller</th><th>Old state</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><a data-ref="src/scheduler.c#sleep_ticks"></a></td><td>SLEEPING</td><td>waits a number of ticks</td></tr>
+    <tr><td><a data-ref="src/process.c#receive"></a></td><td>BLOCKED</td><td>no message in its queue</td></tr>
+    <tr><td><a data-ref="src/serial.c#console_getc"></a></td><td>BLOCKED</td><td>no key typed yet (the shell)</td></tr>
+    <tr><td><a data-ref="src/process.c#process_exit"></a></td><td>TERMINATED</td><td>entry function returned, or killed itself</td></tr>
+    <tr><td><a data-ref="src/interrupt.c#exception_handler"></a></td><td>TERMINATED</td><td>the process caused a CPU exception</td></tr>
+  </tbody>
+</table>
+<p>Here any READY process, even one with a lower priority, is better than none. If <code>pick_next</code> found nothing, the kernel prints <code>[sched] no runnable process - halting</code> and stops with <code>cli; hlt</code>. The comment says this "cannot happen": the null process is READY whenever it is not running, and it never sleeps, blocks or exits, so a process that leaves CURRENT always finds at least pid 0. (If the null process itself were CURRENT, branch 1 would have returned.)</p>
+
+<h3>Dispatching the winner</h3>
+<p>The common tail marks <code>next</code> CURRENT and then:</p>
+<ul>
+  <li><code>next-&gt;prio = next-&gt;base_prio</code>: the aging bonus is spent the moment the process gets the CPU. Without this, a process aged to 30 would keep 30 forever and starve everyone else in turn.</li>
+  <li><code>next-&gt;wait_ticks = 0</code> and <code>quantum_left = quantum</code>: a fresh slice.</li>
+  <li><code>current = next</code> <em>before</em> the switch. The new process resumes inside its own earlier <code>resched</code> call (or in <a data-ref="src/process.c#proc_bootstrap"></a>, which reads <code>current-&gt;entry</code>), so <code>current</code> must already name it.</li>
+  <li>The <code>next != old</code> test is defensive: <code>pick_next</code> returns only READY processes, and <code>old</code> was CURRENT (or already SLEEPING, BLOCKED or TERMINATED) when it ran, so every dispatch that gets this far is a real switch. <code>switches</code> is incremented and <code>ctxsw(&amp;old-&gt;sp, next-&gt;sp)</code> saves the old stack pointer into the old PCB and continues on the new process's stack.</li>
+</ul>
+<div class="callout"><b>"We get here only when old is scheduled again"</b><p>From the old process's point of view, the call to <a data-ref="src/ctxsw.S#ctxsw"></a> takes a long time: other processes run, perhaps for seconds, and one day some later <code>resched</code> picks <code>old</code> and its <code>ctxsw</code> call returns. The line after it runs on the old process's stack, with <code>current == old</code>. Each process that is not running is frozen at exactly this point, inside <code>ctxsw</code> called from <code>resched</code>, except a brand-new one, which has never run (see <a href="ctxsw.html">context switch</a>).</p></div>
+<div class="callout warn"><b>Interrupts must be off</b><p><a data-ref="src/scheduler.h#resched"></a> says so in its prototype comment. A timer tick in the middle of <code>resched</code> would call <code>resched</code> again while <code>current</code>, the states and the stack pointers are half updated. Every caller guarantees it: <a data-ref="src/scheduler.c#yield"></a>, <a data-ref="src/scheduler.c#sleep_ticks"></a>, <a data-ref="src/process.c#receive"></a> and the others call <a data-ref="src/interrupt.h#irq_save"></a> first; the timer and exception paths run in interrupt gates, which clear IF on entry.</p></div>
+
+<h2 id="preempt">sched_check_preempt</h2>
+<pre data-src="src/scheduler.c#sched_check_preempt"></pre>
+<p>This is "switch only if someone strictly outranks me". It is called whenever an event may have made a process READY or changed priorities: after <a data-ref="src/process.c#process_create"></a>, <a data-ref="src/process.c#process_set_priority"></a>, <a data-ref="src/process.c#send"></a> waking a receiver, every non-timer IRQ in <a data-ref="src/interrupt.c#irq_handler"></a> (a key press wakes the shell), and from <a data-ref="src/scheduler.c#sched_tick"></a> on a tick in which a sleeping process woke up.</p>
+<p>The test is strict (<code>&gt;</code>), unlike branch 1 of <code>resched</code> (<code>&gt;=</code>). Waking an <em>equal</em>-priority process does not interrupt the current one; it waits for the end of the slice. You can see this in the <code>run ipc</code> output: producer and consumer both have priority 10, so after each <code>send</code> the producer keeps running long enough to print "sent" before the consumer prints "got".</p>
+<pre data-lang="sh">kacchiOS&gt; run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS&gt; [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+[producer 3] sent 4 to pid 2
+[consumer 2] got 4 from pid 3</pre>
+
+<h2 id="tick">sched_tick: the heartbeat</h2>
+<pre data-src="src/scheduler.c#sched_tick"></pre>
+<p><a data-ref="src/interrupt.c#irq_handler"></a> calls this for IRQ 0 after sending the end-of-interrupt to the PIC (it may switch away and not come back for a while). In order, one tick does four things:</p>
+<ol>
+  <li><b>Accounting.</b> <code>ticks++</code> and <code>current-&gt;cpu_ticks++</code>. The whole tick is charged to whoever was running when it fired, which is the usual approximation for tick-based accounting.</li>
+  <li><b>Sleepers.</b> Every SLEEPING process counts <code>sleep_ticks</code> down; at 0 it becomes READY with <code>wait_ticks = 0</code>.</li>
+  <li><b>Aging.</b> Every READY process except pid 0 counts <code>wait_ticks</code> up; on reaching <code>AGING_INTERVAL</code> (10) the counter restarts and <code>prio</code> grows by <code>AGING_STEP</code> (1), clamped to <code>AGING_CAP</code> (30). It is an <code>else if</code>: a process woken in this tick is not also aged in it. Processes already at or above 30 (base priority 30 or 31) are never changed.</li>
+  <li><b>Quantum and preemption.</b> One tick is taken off <code>quantum_left</code>. At 0, <code>resched()</code> runs (branch 1: switch if an equal or higher priority process waits, else refill and continue). Otherwise, only if a sleeper woke in this tick (the local <code>woke</code> flag), <code>sched_check_preempt()</code> lets it take over at once when it outranks the current process. A process that merely <em>aged</em> past the current one does not preempt; it waits for the next <code>resched</code>.</li>
+</ol>
+<p>Because waking happens <em>before</em> the quantum check, a process woken by this very tick can be dispatched by this very tick.</p>
+<div class="callout why"><b>Why aging does not preempt</b><p>If an aged process could preempt mid-slice, the quantum would lose its meaning whenever it is longer than <code>AGING_INTERVAL</code>: with two equal CPU-bound processes and <code>quantum 20</code>, the waiting one would reach base + 1 after 10 ticks and cut every slice in half. Letting the raised priority count only at the next scheduling decision keeps slices at their configured length while still guaranteeing that a starving process wins the next decision. Waking sleepers still preempt, so an I/O-style process gets the CPU as soon as its wait ends.</p></div>
+
+<h2 id="sleep">yield, sleep_ticks, sleep_ms</h2>
+<pre data-src="src/scheduler.c#yield"></pre>
+<p><a data-ref="src/scheduler.c#yield"></a> disables interrupts and calls <code>resched</code> with the caller still CURRENT, so it hands the CPU to an equal or higher priority READY process, if any. If there is none, the caller keeps the CPU with a refilled quantum. Nothing in the kernel calls it directly at present; <a data-ref="src/scheduler.c#sleep_ticks"></a> uses it for a zero-tick sleep.</p>
+<pre data-src="src/scheduler.c#sleep_ticks"></pre>
+<p><a data-ref="src/scheduler.c#sleep_ticks"></a> stores the count in the PCB, moves the caller to SLEEPING and reschedules (branch 2). <code>sleep_ticks(0)</code> would leave a SLEEPING process that <code>sched_tick</code> decrements from 0 to 4 294 967 295, so it is turned into a <code>yield()</code> instead. The <code>irq_restore</code> after <code>resched</code> runs only after the process has been woken and dispatched again.</p>
+<pre data-src="src/scheduler.c#sleep_ms"></pre>
+<p><a data-ref="src/scheduler.c#sleep_ms"></a> converts milliseconds to ticks and rounds <em>up</em>. Whole seconds and the remainder are converted separately, <code>(ms / 1000) * TICK_HZ + ((ms % 1000) * TICK_HZ + 999) / 1000</code>, so <code>ms * TICK_HZ</code> is never computed and cannot overflow 32 bits for large values. The result: so a process never sleeps less than asked (in whole ticks): with <code>TICK_HZ</code> = 100, 500 ms → 50 ticks, 15 ms → 2 ticks, 1 ms → 1 tick, 0 ms → 0 ticks (a yield).</p>
+<div class="callout"><b>A sleep is "at most n ticks of waiting"</b><p>The countdown starts at the next tick boundary, and the call usually happens part way through a tick. So <code>sleep_ticks(n)</code> wakes the process after between n − 1 and n tick periods, and the process then still has to be picked. Wake-up is "READY", not "running": a lower-priority sleeper may wait longer.</p></div>
+
+<h2 id="config">Configuration and statistics</h2>
+<pre data-src="src/scheduler.c#sched_set_quantum"></pre>
+<p><a data-ref="src/scheduler.c#sched_set_quantum"></a> accepts 1 to 1000 ticks (10 ms to 10 s) and returns <code>SYSERR</code> otherwise; the shell answers <code>quantum must be 1-1000 ticks</code>. A smaller quantum takes effect at once (<code>quantum_left</code> is clipped); a larger one from the next dispatch. The getters and <a data-ref="src/scheduler.c#sched_set_aging"></a> are one-liners; <code>stats</code> in the shell prints <a data-ref="src/scheduler.c#sched_get_ticks"></a> and <a data-ref="src/scheduler.c#sched_get_switches"></a>.</p>
+<pre data-lang="sh">kacchiOS&gt; quantum
+quantum = 5 ticks (50 ms)
+kacchiOS&gt; quantum 2
+quantum = 2 ticks (20 ms)
+kacchiOS&gt; quantum 0
+quantum must be 1-1000 ticks
+kacchiOS&gt; stats
+uptime 17.79 s, 1779 ticks, 525 context switches, quantum 2, aging on, 2 processes</pre>
+
+<h2 id="round-robin">Round robin in practice</h2>
+<p><code>run hog</code> twice starts two CPU-bound processes with the default priority 10. Each needs 300 ticks of CPU and prints every 50 ticks. Captured from QEMU:</p>
+<pre data-lang="sh">kacchiOS&gt; run hog
+created 'hog' pid 2 priority 10
+kacchiOS&gt; [hog 2] started, needs 300 ticks of CPU
+run hog
+created 'hog' pid 3 priority 10
+kacchiOS&gt; [hog 3] started, needs 300 ticks of CPU
+[hog 2] cpu=50 ticks, uptime=128
+[hog 3] cpu=50 ticks, uptime=212
+[hog 2] cpu=100 ticks, uptime=228
+[hog 3] cpu=100 ticks, uptime=312
+[hog 2] cpu=150 ticks, uptime=328
+[hog 3] cpu=150 ticks, uptime=412
+...
+[hog 2] done
+[hog 3] done</pre>
+<p>Once both run, each gains 50 ticks of CPU every 100 ticks of uptime: they alternate in 5-tick slices and each gets half the CPU. (Pid 2 is ahead because it ran alone while the second command was typed.) The shell, at priority 31, still answers immediately: a key press wakes it and <code>sched_check_preempt</code> lets it in, because 31 &gt; 10.</p>
+
+<h3 id="quantum-tradeoff">Choosing the quantum</h3>
+<p>The quantum trades responsiveness against overhead. A short slice lets equal-priority processes take turns often, so each one makes visible progress sooner; but every slice ends in a context switch, and a switch is work that does nothing for any process. A long slice wastes less time on switching but makes each process wait longer for its turn (with <em>n</em> equal processes, up to (<em>n</em> − 1) × quantum). The same two-hog experiment with three quantum values, counting <code>stats</code> before and after (the counts also include about 40 switches caused by typing the commands, since every key wakes the shell):</p>
+<table>
+  <thead><tr><th>Quantum</th><th>Context switches for two 300-tick hogs</th></tr></thead>
+  <tbody>
+    <tr><td>1 tick (10 ms)</td><td>566</td></tr>
+    <tr><td>5 ticks (50 ms, default)</td><td>148</td></tr>
+    <tr><td>20 ticks (200 ms)</td><td>72</td></tr>
+  </tbody>
+</table>
+<p>In kacchiOS <code>ctxsw</code> itself is only 14 instructions (plus the scan in <code>pick_next</code>), so the overhead is small in absolute terms; on a real system, switching also costs cache and TLB misses, which is why real quanta are a few milliseconds rather than microseconds. The quantum only matters among <em>equal</em> priorities: a higher-priority process preempts at once whatever the quantum.</p>
+
+<h2 id="aging">Aging, with real numbers</h2>
+<p>Strict priority scheduling has a weakness: a low-priority process can <em>starve</em>, waiting forever while higher-priority processes keep the CPU busy. <code>run aging</code> (in <a data-ref="src/shell.c#cmd_run"></a>) shows it: it starts <code>hog-hi</code>, a <a data-ref="src/shell.c#demo_hog"></a> that needs 600 ticks of CPU at priority 20, and <code>low</code>, a <a data-ref="src/shell.c#demo_low"></a> at priority 2 that only wants three single ticks of CPU and prints the tick at which it got each one.</p>
+
+<h3>Aging off: starvation</h3>
+<pre data-lang="sh">kacchiOS&gt; aging off
+aging is off
+kacchiOS&gt; run aging
+aging is OFF: 'low' (prio 2) competes with a CPU hog (prio 20)
+created 'hog-hi' pid 2 priority 20
+created 'low' pid 3 priority 2
+kacchiOS&gt; [hog-hi 2] started, needs 600 ticks of CPU
+[hog-hi 2] cpu=50 ticks, uptime=1011
+...
+[hog-hi 2] cpu=550 ticks, uptime=1511
+[hog-hi 2] done
+[low 3] got the CPU at tick 1561 (round 1)
+[low 3] got the CPU at tick 1581 (round 2)
+[low 3] got the CPU at tick 1601 (round 3)
+[low 3] done</pre>
+<p><code>low</code> waits the full 6 seconds. Had the hog never finished, <code>low</code> would never have run. Its rounds are then 20 ticks apart: with nobody else READY (the null process has priority 0), nobody preempts it, so each round ends at <code>demo_low</code>'s limit of 20 of its own ticks.</p>
+
+<h3>Aging on: low gets a turn every ~185 ticks</h3>
+<pre data-lang="sh">kacchiOS&gt; aging on
+aging is on
+kacchiOS&gt; run aging
+aging is ON: 'low' (prio 2) competes with a CPU hog (prio 20)
+created 'hog-hi' pid 2 priority 20
+created 'low' pid 3 priority 2
+kacchiOS&gt; [hog-hi 2] started, needs 600 ticks of CPU
+[hog-hi 2] cpu=50 ticks, uptime=107
+[hog-hi 2] cpu=100 ticks, uptime=157
+[hog-hi 2] cpu=150 ticks, uptime=207
+[low 3] got the CPU at tick 237 (round 1)
+[hog-hi 2] cpu=200 ticks, uptime=262
+[hog-hi 2] cpu=250 ticks, uptime=312
+[hog-hi 2] cpu=300 ticks, uptime=362
+[hog-hi 2] cpu=350 ticks, uptime=412
+[low 3] got the CPU at tick 422 (round 2)
+[hog-hi 2] cpu=400 ticks, uptime=467
+[hog-hi 2] cpu=450 ticks, uptime=517
+[hog-hi 2] cpu=500 ticks, uptime=567
+[low 3] got the CPU at tick 607 (round 3)
+[hog-hi 2] cpu=550 ticks, uptime=622
+[hog-hi 2] cpu=600 ticks, uptime=672
+[hog-hi 2] done
+[low 3] done</pre>
+<p>The arithmetic. The hog started at tick 57 (it reached 50 ticks of CPU at 107). <code>low</code> waits in READY and gains +1 every 10 ticks. To <em>tie</em> with the hog it must climb from 2 to 20: 18 steps × 10 ticks = 180 ticks. Aging alone never preempts, but at the hog's next quantum expiry <code>resched</code> switches to <code>low</code> (equal priority is enough there). The hog's slices end every 5 ticks counted from its dispatch, and 180 is a multiple of 5, so the tie and the slice end land on the same tick: 57 + 180 = <b>237</b>.</p>
+<p>On dispatch <code>low</code>'s priority drops back to 2, but nothing interrupts it mid-quantum: the hog's 20 does not preempt, because no sleeper woke. <a data-ref="src/shell.c#demo_low"></a> computes until it has been preempted once, so it keeps the CPU for its full 5-tick quantum. At the quantum end <code>resched</code> gives the CPU back to the hog (20 &gt; 2), and the climb starts again: 5 ticks of running + 180 ticks of waiting = 185, exactly the gap between 237, 422 and 607. The hog loses 15 ticks out of about 565, and nobody starves.</p>
+<div class="callout tip"><b>Why the cap is 30</b><p><code>AGING_CAP</code> is 30 and the shell runs at 31. However long a process waits, aging alone never lifts it above the shell, so the console stays responsive. A process created with priority 31 can still tie with the shell; that is the user's choice, not aging's.</p></div>
+
+<h2 id="model">Live: step the scheduler</h2>
+<p>This simulator runs a line-by-line JavaScript port of <a data-ref="src/scheduler.c#pick_next"></a>, <a data-ref="src/scheduler.c#resched"></a>, <a data-ref="src/scheduler.c#sched_check_preempt"></a>, <a data-ref="src/scheduler.c#sched_tick"></a> and <a data-ref="src/scheduler.c#sleep_ticks"></a>, with the same constants (<code>NPROC</code> 16, interval 10, step 1, cap 30). The null process is pid 0; your processes are pids 1, 2, … At tick 0 all of them are READY and the model calls <code>sched_check_preempt()</code> once, as <code>process_create</code> does. In each tick, the running process runs (a "sleeper" that has used its burst calls <code>sleep_ticks</code> first), then the timer fires and <code>sched_tick()</code> runs.</p>
+<style>
+  .sim-grid { overflow-x: auto; margin-top: 10px; padding: 6px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  .sim-row { display: flex; align-items: flex-end; height: 20px; white-space: nowrap; }
+  .sim-row > b { flex: 0 0 92px; font: 12px var(--mono); padding: 0 6px; overflow: hidden; text-overflow: ellipsis; align-self: center; }
+  .sim-row > i { flex: 0 0 4px; width: 4px; margin-right: 1px; display: block; }
+  .sim-axis { font: 11px var(--mono); color: var(--muted); padding-left: 98px; }
+  .sim-procs td, .sim-procs th { padding: 3px 5px; }
+  .sim-procs input, .sim-procs select { width: 100%; min-width: 48px; }
+  .sim-state td { font: 12px var(--mono); padding: 2px 6px; }
+  .sim-key { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .sim-key i { display: inline-block; width: 10px; height: 10px; margin: 0 3px 0 10px; vertical-align: -1px; }
+</style>
+<div class="demo" id="sim-demo"><header>Scheduler model (JavaScript port of scheduler.c, not the compiled C)</header><div class="body">
+  <div class="row">
+    <div><label for="sim-preset">Scenario</label><select id="sim-preset">
+      <option value="rr">Round robin: three CPU-bound processes, priority 10</option>
+      <option value="aging">run aging: hog-hi 20 vs low 2</option>
+      <option value="sleeper">A sleeper wakes and preempts a hog</option>
+      <option value="mixed">Mixed: two hogs, a sleeper, a low process</option>
+    </select></div>
+    <div><label for="sim-q">Quantum (ticks, 1–1000)</label><input type="number" id="sim-q" value="5" min="1" max="1000"></div>
+    <div><label for="sim-aging">Aging</label><select id="sim-aging"><option value="1">on</option><option value="0">off</option></select></div>
+  </div>
+  <table class="sim-procs"><thead><tr><th>name</th><th>base prio</th><th>kind</th><th>burst</th><th>sleep</th><th></th></tr></thead><tbody id="sim-rows"></tbody></table>
+  <div class="row" style="margin-top:8px">
+    <button id="sim-add" style="flex:0 0 auto">Add process</button>
+    <button id="sim-reset" style="flex:0 0 auto">Reset</button>
+    <button id="sim-1" class="primary" style="flex:0 0 auto">Step 1 tick</button>
+    <button id="sim-50" style="flex:0 0 auto">Run 50 ticks</button>
+    <button id="sim-200" style="flex:0 0 auto">Run 200 ticks</button>
+  </div>
+  <div class="sim-grid" id="sim-grid"></div>
+  <div class="sim-key"><i style="background:var(--text)"></i>running <i style="background:var(--text);opacity:.3"></i>READY (bar height = effective priority, 0–31) <i style="border-bottom:2px solid var(--faint)"></i>sleeping</div>
+  <div class="out" id="sim-out"></div>
+  <p class="note">Try: the aging scenario, then <b>Run 200</b> twice: <code>low</code> runs at ticks 180–184 and 365–369 (the real kernel printed 237 and 422: 180 ticks after the hog started at 57, then +185), and its bar climbs in steps of one every 10 ticks. Set aging <b>off</b> and reset: <code>low</code> never runs. In round robin, change the quantum to 1 or 20 and watch the strip and the switch count. In the sleeper scenario, the priority-15 sleeper takes the CPU the same tick it wakes. "burst" and "sleep" apply to sleepers only: run that many ticks, then <code>sleep_ticks(sleep)</code>. Editing the table resets the run; quantum and aging change live, like the shell commands.</p>
+</div></div>
+
+<h2 id="gotchas">Edge cases and design notes</h2>
+<ul>
+  <li><b>One global slice.</b> <code>quantum_left</code> belongs to whoever is running. A process preempted after 2 of its 5 ticks gets a full 5 again next time, not 3.</li>
+  <li><b>Keeping the CPU refills the slice.</b> If the quantum ends and nobody of equal or higher priority is READY, branch 1 resets <code>quantum_left</code> and the process simply continues; there is no switch and <code>switches</code> does not change.</li>
+  <li><b>Aging waits for the next decision.</b> A process aged above the running one is not dispatched until the running process's quantum ends or it blocks; only a waking sleeper preempts mid-quantum.</li>
+  <li><b>Aging only while READY.</b> Sleeping and blocked processes do not age; they are not competing for the CPU.</li>
+  <li><b>A priority change resets aging.</b> <a data-ref="src/process.c#process_set_priority"></a> sets both <code>base_prio</code> and <code>prio</code>, discarding any bonus.</li>
+  <li><b>The null process is never aged</b> (<code>p-&gt;pid != 0</code>), so it stays at 0 and never competes with real work.</li>
+</ul>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="ctxsw.html">src/ctxsw.S: context switch</a>: what <code>ctxsw(&amp;old-&gt;sp, next-&gt;sp)</code> does to the stacks.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a>: from the PIT to <code>iret</code> on another process's stack.</li>
+  <li><a href="process.html">process manager</a>: states, the legal-transition table, creation and exit.</li>
+  <li><a href="interrupts.html">interrupts</a>: the PIT at 100 Hz and <code>irq_handler</code>.</li>
+  <li><a href="ipc.html">message passing</a>: <code>receive</code> blocks, <code>send</code> wakes.</li>
+  <li><a href="kernel-shell.html">kmain and shell</a>: the <code>quantum</code>, <code>aging</code> and <code>stats</code> commands and the demo programs.</li>
+  <li><a href="viva.html">Viva questions</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(() => {
+  const NPROC = 16, AGING_INTERVAL = 10, AGING_STEP = 1, AGING_CAP = 30;
+
+  function newSim(specs, quantum, aging) {
+    const S = { proctab: [], current: null, quantum, quantum_left: quantum,
+                aging_enabled: aging ? 1 : 0, ticks: 0, switches: 0, history: [], log: [] };
+    for (let i = 0; i < NPROC; i++)
+      S.proctab.push({ pid: i, state: "FREE", name: "", base_prio: 0, prio: 0,
+                       wait_ticks: 0, sleep_ticks: 0, cpu_ticks: 0, kind: "cpu", run: 0, sleep: 0, ran: 0 });
+    const nul = S.proctab[0];
+    Object.assign(nul, { name: "null", state: "CURRENT", kind: "idle" });
+    S.current = nul;
+    specs.slice(0, NPROC - 1).forEach((sp, i) => {
+      const p = S.proctab[i + 1];
+      Object.assign(p, { name: sp.name, base_prio: sp.prio, prio: sp.prio, kind: sp.kind,
+                         run: Math.max(1, sp.run | 0), sleep: Math.max(1, sp.sleep | 0), state: "READY" });
+    });
+    sched_check_preempt(S, "start");
+    return S;
+  }
+
+  function pick_next(S, after) {
+    let best = null;
+    for (let k = 1; k <= NPROC; k++) {
+      const p = S.proctab[(after + k) % NPROC];
+      if (p.state === "READY" && (!best || p.prio > best.prio)) best = p;
+    }
+    return best;
+  }
+
+  function resched(S, why) {
+    const old = S.current;
+    const next = pick_next(S, old.pid);
+    if (old.state === "CURRENT") {
+      if (!next || next.prio < old.prio) {
+        S.quantum_left = S.quantum;
+        return;
+      }
+      old.state = "READY";
+      old.wait_ticks = 0;
+    }
+    if (!next) throw new Error("no runnable process - halting");
+    next.state = "CURRENT";
+    next.prio = next.base_prio;
+    next.wait_ticks = 0;
+    S.quantum_left = S.quantum;
+    S.current = next;
+    if (next !== old) {
+      S.switches++;
+      S.log.push({ t: S.ticks, from: old.pid, to: next.pid, why });
+    }
+  }
+
+  function sched_check_preempt(S, why) {
+    const best = pick_next(S, S.current.pid);
+    if (best && best.prio > S.current.prio) resched(S, why);
+  }
+
+  function sched_tick(S) {
+    let woke = 0;
+    S.ticks++;
+    S.current.cpu_ticks++;
+    S.current.ran++;
+    for (let i = 0; i < NPROC; i++) {
+      const p = S.proctab[i];
+      if (p.state === "SLEEPING") {
+        if (--p.sleep_ticks === 0) {
+          p.state = "READY";
+          p.wait_ticks = 0;
+          woke = 1;
+        }
+      } else if (p.state === "READY" && S.aging_enabled && p.pid !== 0) {
+        if (++p.wait_ticks >= AGING_INTERVAL) {
+          p.wait_ticks = 0;
+          if (p.prio < AGING_CAP) {
+            p.prio += AGING_STEP;
+            if (p.prio > AGING_CAP) p.prio = AGING_CAP;
+          }
+        }
+      }
+    }
+    if (S.quantum_left > 0) S.quantum_left--;
+    if (S.quantum_left === 0) resched(S, "quantum");
+    else if (woke) sched_check_preempt(S, "sleeper woke");
+  }
+
+  function sleep_ticks(S, t) {
+    S.current.sleep_ticks = t;
+    S.current.state = "SLEEPING";
+    resched(S, "sleep");
+  }
+
+  function step(S) {
+    for (let guard = 0; guard < NPROC; guard++) {
+      const c = S.current;
+      if (c.kind !== "sleeper" || c.ran < c.run) break;
+      c.ran = 0;
+      sleep_ticks(S, c.sleep);
+    }
+    S.history.push({ t: S.ticks, run: S.current.pid,
+                     st: S.proctab.map((p) => [p.state, p.prio]) });
+    sched_tick(S);
+  }
+
+  function set_quantum(S, t) {
+    if (!(t >= 1 && t <= 1000)) return false;
+    S.quantum = t;
+    if (S.quantum_left > S.quantum) S.quantum_left = S.quantum;
+    return true;
+  }
+  const $ = (id) => document.getElementById(id);
+  const esc = (window.DIY && DIY.esc) || ((s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]));
+  const PRESETS = {
+    rr: [{ name: "A", prio: 10, kind: "cpu" }, { name: "B", prio: 10, kind: "cpu" }, { name: "C", prio: 10, kind: "cpu" }],
+    aging: [{ name: "hog-hi", prio: 20, kind: "cpu" }, { name: "low", prio: 2, kind: "cpu" }],
+    sleeper: [{ name: "hog", prio: 10, kind: "cpu" }, { name: "io", prio: 15, kind: "sleeper", run: 2, sleep: 20 }],
+    mixed: [{ name: "hog1", prio: 10, kind: "cpu" }, { name: "hog2", prio: 10, kind: "cpu" },
+            { name: "io", prio: 12, kind: "sleeper", run: 1, sleep: 15 }, { name: "low", prio: 3, kind: "cpu" }],
+  };
+  const color = (pid) => pid === 0 ? "var(--faint)" : `hsl(${(pid * 67 + 200) % 360} 65% 50%)`;
+  let specs = [], S = null, msg = "";
+
+  const renderRows = () => {
+    $("sim-rows").innerHTML = specs.map((sp, i) =>
+      `<tr data-i="${i}"><td><input type="text" data-k="name" value="${esc(sp.name)}" aria-label="name"></td>` +
+      `<td><input type="number" data-k="prio" min="1" max="31" value="${sp.prio}" aria-label="base priority"></td>` +
+      `<td><select data-k="kind" aria-label="kind"><option value="cpu"${sp.kind === "cpu" ? " selected" : ""}>CPU-bound</option>` +
+      `<option value="sleeper"${sp.kind === "sleeper" ? " selected" : ""}>sleeper</option></select></td>` +
+      `<td><input type="number" data-k="run" min="1" value="${sp.run || 2}" aria-label="burst ticks"></td>` +
+      `<td><input type="number" data-k="sleep" min="1" value="${sp.sleep || 20}" aria-label="sleep ticks"></td>` +
+      `<td><button data-del aria-label="remove">✕</button></td></tr>`).join("");
+  };
+  const reset = () => {
+    msg = "";
+    S = newSim(specs, Math.max(1, Math.min(1000, +$("sim-q").value || 5)), $("sim-aging").value === "1");
+    render();
+  };
+  const render = () => {
+    const n = specs.length + 1;
+    const hist = S.history.slice(-200);
+    let g = "";
+    for (let pid = 0; pid < n; pid++) {
+      const p = S.proctab[pid];
+      g += `<div class="sim-row"><b title="pid ${pid}">${pid} ${esc(p.name)}</b>`;
+      for (const h of hist) {
+        const [st, prio] = h.st[pid];
+        const tip = `tick ${h.t}: ${st === "CURRENT" ? "running" : st}, prio ${prio}`;
+        if (h.run === pid) g += `<i title="${tip}" style="height:18px;background:${color(pid)}"></i>`;
+        else if (st === "READY") g += `<i title="${tip}" style="height:${Math.max(2, Math.round(prio / 31 * 18))}px;background:${color(pid)};opacity:.3"></i>`;
+        else if (st === "SLEEPING") g += `<i title="${tip}" style="height:2px;background:var(--faint)"></i>`;
+        else g += `<i title="${tip}"></i>`;
+      }
+      g += `</div>`;
+    }
+    const first = hist.length ? hist[0].t : 0;
+    g += `<div class="sim-axis">ticks ${first} … ${S.ticks}${S.history.length > 200 ? " (last 200)" : ""}</div>`;
+    $("sim-grid").innerHTML = g;
+
+    let o = `tick ${S.ticks}   current = pid ${S.current.pid} (${esc(S.current.name)})   quantum_left ${S.quantum_left}/${S.quantum}   ` +
+            `aging ${S.aging_enabled ? "on" : "off"}   switches ${S.switches}\n`;
+    if (msg) o += msg + "\n";
+    o += `<table class="sim-state"><tr><th>pid</th><th>name</th><th>state</th><th>prio</th><th>base</th><th>wait_ticks</th><th>sleep_ticks</th><th>cpu_ticks</th></tr>`;
+    for (let pid = 0; pid < n; pid++) {
+      const p = S.proctab[pid];
+      o += `<tr><td>${pid}</td><td>${esc(p.name)}</td><td>${p.state}</td><td>${p.prio}</td><td>${p.base_prio}</td>` +
+           `<td>${p.wait_ticks}</td><td>${p.state === "SLEEPING" ? p.sleep_ticks : "-"}</td><td>${p.cpu_ticks}</td></tr>`;
+    }
+    o += `</table>Last switches:\n` + (S.log.slice(-6).reverse().map((e) =>
+      `  tick ${e.t}: pid ${e.from} → pid ${e.to}  (${e.why})`).join("\n") || "  none");
+    $("sim-out").innerHTML = o;
+  };
+  const run = (k) => {
+    try { for (let i = 0; i < k; i++) step(S); } catch (e) { msg = esc(e.message); }
+    render();
+  };
+
+  $("sim-rows").addEventListener("change", (ev) => {
+    const tr = ev.target.closest("tr"), k = ev.target.dataset.k;
+    if (!tr || !k) return;
+    const sp = specs[+tr.dataset.i];
+    if (k === "name" || k === "kind") sp[k] = ev.target.value;
+    else {
+      let v = Math.round(+ev.target.value) || 1;
+      if (k === "prio") v = Math.max(1, Math.min(31, v)); else v = Math.max(1, Math.min(1000, v));
+      sp[k] = v; ev.target.value = v;
+    }
+    reset();
+  });
+  $("sim-rows").addEventListener("click", (ev) => {
+    if (!ev.target.matches("[data-del]")) return;
+    specs.splice(+ev.target.closest("tr").dataset.i, 1);
+    renderRows(); reset();
+  });
+  $("sim-add").onclick = () => {
+    if (specs.length >= 15) return;
+    specs.push({ name: "p" + (specs.length + 1), prio: 10, kind: "cpu", run: 2, sleep: 20 });
+    renderRows(); reset();
+  };
+  $("sim-preset").onchange = () => { specs = PRESETS[$("sim-preset").value].map((s) => ({ ...s })); renderRows(); reset(); };
+  $("sim-reset").onclick = reset;
+  $("sim-q").onchange = () => {
+    msg = set_quantum(S, +$("sim-q").value) ? `sched_set_quantum(${+$("sim-q").value}) → OK`
+                                            : `sched_set_quantum(${esc($("sim-q").value)}) → SYSERR: quantum must be 1-1000 ticks`;
+    render();
+  };
+  $("sim-aging").onchange = () => { S.aging_enabled = $("sim-aging").value === "1" ? 1 : 0; msg = `aging is ${S.aging_enabled ? "on" : "off"}`; render(); };
+  $("sim-1").onclick = () => run(1);
+  $("sim-50").onclick = () => run(50);
+  $("sim-200").onclick = () => run(200);
+  $("sim-preset").onchange();
+})();
+</script>
+</body>
+</html>

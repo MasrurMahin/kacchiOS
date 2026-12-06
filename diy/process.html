@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Process manager — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/process.c: process manager</h1>
+<p class="tagline">The process table, the six process states and the table of legal moves between them, creating a process by hand-building its first stack frame, ending and reaping it, and the utility functions behind <code>ps</code>.</p>
+<p class="hatnote">Message passing lives in the same file and has its own page: <a href="ipc.html">Message passing (IPC)</a>. The policy that picks which process runs is on <a href="scheduler.html">scheduler</a>.</p>
+
+<aside class="infobox" data-file="src/process.c" data-title="process manager" data-context="kmain (null process, shell), shell commands, scheduler, interrupt handlers">
+  <span data-row="Header"><a href="source.html#src/process.h"><code>src/process.h</code></a></span>
+  <span data-row="Table size"><code>NPROC</code> = 16 slots, pid 0 to 15</span>
+  <span data-row="States">FREE, CURRENT, READY, BLOCKED, SLEEPING, TERMINATED</span>
+  <span data-row="Tests"><a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a> (<code>ps</code>, <code>run crash</code>, <code>kill 2</code>)</span>
+</aside>
+
+<p class="lead">A <b>process</b> is a program in execution: some code, a stack it runs on, and the CPU registers it was using. The kernel cannot keep every process's registers in the CPU at once, so it keeps a record of each process in a <b>process control block</b> (PCB). kacchiOS stores all PCBs in a fixed array, <a data-ref="src/process.c#proctab"></a>, and a pointer, <a data-ref="src/process.c#current"></a>, to the one that is running. This file creates processes, moves them between states, ends them, and frees their memory.</p>
+
+<h2>The process control block</h2>
+<p><a data-ref="src/process.h#pcb_t"></a> is everything the kernel knows about one process. In the compiled kernel it is 136 bytes (the disassembly indexes <code>proctab</code> with <code>imul $0x88</code>), so the whole table is 16 &times; 136 = 2176 bytes in BSS.</p>
+<pre data-src="src/process.h#pcb_t"></pre>
+
+<dl class="defs">
+  <dt><code>pid</code>, <code>state</code>, <code>name</code></dt>
+  <dd>The process id, its state (one of <a data-ref="src/process.h#pstate_t"></a>), and a name of up to 15 characters plus the terminating zero (<a data-ref="src/process.h#PNAME_LEN"></a> is 16, and <code>strncpy_safe</code> always leaves room for the zero).</dd>
+
+  <dt><code>sp</code>: why only the stack pointer</dt>
+  <dd>A PCB in a textbook has a "saved registers" area. kacchiOS saves registers on the process's <em>own stack</em> instead: when <a data-ref="src/ctxsw.S#ctxsw"></a> switches away, it pushes <code>ebp</code>, <code>ebx</code>, <code>esi</code>, <code>edi</code> and EFLAGS, then writes the final <code>esp</code> into <code>sp</code>. The other registers are already on the stack too: the C compiler saves the caller-saved ones (<code>eax</code>, <code>ecx</code>, <code>edx</code>) around the call, and if the switch happens inside an interrupt, the stub's <code>pusha</code> and the CPU's own push of EIP, CS and EFLAGS have stored everything. So one number is enough to find all of it again. This is the design XINU uses.</dd>
+
+  <dt><code>stack_base</code>, <code>stack_size</code></dt>
+  <dd>The lowest address of the stack (what <a data-ref="src/memory.c#stack_alloc"></a> returned) and its size rounded up to whole 4 KB slots. x86 stacks grow downward, so the process starts at <code>stack_base + stack_size</code> and moves toward <code>stack_base</code>. The null process has <code>stack_base == NULL</code>: it runs on the boot stack, which nobody allocated.</dd>
+
+  <dt><code>entry</code>, <code>arg</code></dt>
+  <dd>The function the process runs and the one argument it gets (<a data-ref="src/process.h#proc_entry_t"></a> is <code>void (*)(void*)</code>). They are kept in the PCB, not on the new stack, because every process starts in the same function, <a data-ref="src/process.c#proc_bootstrap"></a>, which reads them from <code>current</code>.</dd>
+
+  <dt><code>base_prio</code> and <code>prio</code></dt>
+  <dd><code>base_prio</code> is the priority the process was given, by <a data-ref="src/process.c#process_create"></a> or the <code>prio</code> command. <code>prio</code> is the <em>effective</em> priority the scheduler compares. They differ only because of <b>aging</b>: <a data-ref="src/scheduler.c#sched_tick"></a> adds 1 to <code>prio</code> for every 10 ticks a process waits READY, up to 30, and <a data-ref="src/scheduler.c#resched"></a> sets <code>prio = base_prio</code> again when the process gets the CPU. Keeping both is what lets the bonus be "used up" without forgetting the real priority. <code>ps</code> prints both columns, PRIO and BASE.</dd>
+
+  <dt><code>wait_ticks</code></dt>
+  <dd>Ticks spent READY since the last aging step. <code>sched_tick</code> counts it up and resets it to 0 at every step; <code>resched</code> resets it when a process is preempted or dispatched, and <code>sched_tick</code> resets it when a sleeper wakes, so waiting time is counted from the moment a process became READY.</dd>
+
+  <dt><code>sleep_ticks</code></dt>
+  <dd>Ticks left while SLEEPING. <a data-ref="src/scheduler.c#sleep_ticks"></a> sets it, <code>sched_tick</code> counts it down and makes the process READY at zero.</dd>
+
+  <dt><code>volatile uint32_t cpu_ticks</code></dt>
+  <dd>How many timer ticks happened while this process was <code>current</code>. The timer interrupt increments it behind the running code's back. <code>volatile</code> tells the compiler that, so a loop such as <code>while (current-&gt;cpu_ticks &lt; limit)</code> in <code>demo_hog</code> reads memory every time. Without it, at <code>-O2</code> GCC may load the value once into a register and spin forever, because nothing inside the loop changes it.</dd>
+
+  <dt><code>msgq</code>, <code>msg_head</code>, <code>msg_count</code></dt>
+  <dd>A circular queue of up to <a data-ref="src/process.h#MSGQ_LEN"></a> (8) <a data-ref="src/process.h#message_t"></a> entries waiting to be received. See <a href="ipc.html">Message passing</a>.</dd>
+</dl>
+
+<h2>The process table and pid = index</h2>
+<p><a data-ref="src/process.c#proctab"></a> is a plain array of <a data-ref="src/process.h#NPROC"></a> PCBs. A process's pid is its index in the array, so finding a process is <code>&amp;proctab[pid]</code>, no search. <a data-ref="src/process.c#process_init"></a> zeroes the table and writes <code>proctab[i].pid = i</code> once; <code>process_create</code> keeps that pid when it reuses a slot. A slot whose state is <code>PR_FREE</code> is unused.</p>
+<pre data-src="src/process.c#process_init"></pre>
+<p>The consequence is that pids are reused: a new process takes the lowest free slot from 1 up. In the real run below, the consumer was pid 2; after it ended and was reaped, the next process, the listener, became pid 2 as well.</p>
+<pre data-lang="sh">
+kacchiOS&gt; run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+...
+kacchiOS&gt; run listener
+created 'listener' pid 2 priority 10
+</pre>
+
+<h2>The null process (pid 0)</h2>
+<p>At boot there are no processes, only <code>kmain</code> running on the 16 KB boot stack from <a href="source.html#src/boot.S">boot.S</a>. <code>process_init</code> turns that running code into pid 0, named <code>null</code>, with state CURRENT and priority <a data-ref="src/process.h#PRIO_MIN"></a> (0). Nothing is copied: its <code>sp</code> is filled in by <code>ctxsw</code> the first time it is switched away from, like any other process.</p>
+<p>Several rules make pid 0 special:</p>
+<ul>
+  <li>Every other process needs a priority from 1 to 31, so the null process loses to all of them and runs only when nothing else is READY. Then it loops in <code>kmain</code>: <a data-ref="src/process.c#process_reap"></a>, then <code>hlt</code> until the next interrupt (see <a href="kernel-shell.html">kmain and shell</a>).</li>
+  <li>Because it never blocks, sleeps or exits, it is always READY or CURRENT. <a data-ref="src/scheduler.c#pick_next"></a> therefore always finds something to run.</li>
+  <li><a data-ref="src/process.c#process_kill"></a>, <a data-ref="src/process.c#process_set_priority"></a>, <a data-ref="src/process.c#send"></a> and <code>process_reap</code> skip or refuse pid 0; aging skips it; <code>process_create</code> never hands out slot 0.</li>
+  <li>An exception in pid 0 halts the system (<a data-ref="src/interrupt.c#exception_handler"></a>), since there is nothing to fall back to.</li>
+</ul>
+
+<h2>States and legal transitions</h2>
+<p><a data-ref="src/process.h#pstate_t"></a> has six states. The assignment asks for CURRENT, READY and TERMINATED; BLOCKED and SLEEPING are added so that waiting does not burn CPU, and FREE marks an empty slot.</p>
+<table>
+<thead><tr><th>State</th><th>Meaning</th><th>Who sets it</th></tr></thead>
+<tbody>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_FREE"></a></td><td>Slot unused</td><td><code>process_init</code>, <code>process_reap</code></td></tr>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_CURRENT"></a></td><td>Running on the CPU right now. Exactly one process is CURRENT.</td><td><code>resched</code></td></tr>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_READY"></a></td><td>Could run, waiting for the CPU</td><td><code>process_create</code>, <code>resched</code> (preempted), <code>send</code>, <code>serial_irq</code>, <code>sched_tick</code> (wake)</td></tr>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_BLOCKED"></a></td><td>Waiting for a message or for console input</td><td><a data-ref="src/process.c#receive"></a>, <a data-ref="src/serial.c#console_getc"></a></td></tr>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_SLEEPING"></a></td><td>Waiting for <code>sleep_ticks</code> timer ticks</td><td><a data-ref="src/scheduler.c#sleep_ticks"></a></td></tr>
+<tr><td><a data-ref="src/process.h#pstate_t.PR_TERMINATED"></a></td><td>Finished, resources not yet freed</td><td><code>process_exit</code>, <code>process_kill</code>, <code>exception_handler</code></td></tr>
+</tbody>
+</table>
+
+<p>Not every change makes sense. A FREE slot cannot become CURRENT without being created first, and a TERMINATED process must never run again. The allowed moves are written down once, as data, in <a data-ref="src/process.c#legal"></a>: <code>legal[from][to]</code> is 1 when the move is allowed.</p>
+<pre data-src="src/process.c#legal"></pre>
+
+<table>
+<thead><tr><th>from \ to</th><th>FREE</th><th>CURRENT</th><th>READY</th><th>BLOCKED</th><th>SLEEPING</th><th>TERMINATED</th></tr></thead>
+<tbody>
+<tr><th>FREE</th><td></td><td></td><td>&#10003; create</td><td></td><td></td><td></td></tr>
+<tr><th>CURRENT</th><td></td><td></td><td>&#10003; preempt, yield</td><td>&#10003; receive, console_getc</td><td>&#10003; sleep</td><td>&#10003; exit, fault</td></tr>
+<tr><th>READY</th><td></td><td>&#10003; dispatch</td><td></td><td></td><td></td><td>&#10003; kill</td></tr>
+<tr><th>BLOCKED</th><td></td><td></td><td>&#10003; message, key typed</td><td></td><td></td><td>&#10003; kill</td></tr>
+<tr><th>SLEEPING</th><td></td><td></td><td>&#10003; timer</td><td></td><td></td><td>&#10003; kill</td></tr>
+<tr><th>TERMINATED</th><td>&#10003; reap</td><td></td><td></td><td></td><td></td><td></td></tr>
+</tbody>
+</table>
+<p>Twelve moves are legal out of 36. Note what is missing: BLOCKED and SLEEPING go back to READY, never straight to CURRENT, so the scheduler always decides who runs; nothing goes from READY to BLOCKED, because only a running process can decide to wait; and no state moves to itself.</p>
+
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 880 450" role="img" aria-label="Process state diagram with the twelve legal transitions">
+  <defs><marker id="pr-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="box ext" x="20" y="200" width="110" height="50" rx="10"/><text class="title" x="75" y="230" text-anchor="middle">FREE</text>
+  <rect class="box" x="220" y="200" width="130" height="50" rx="10"/><text class="title" x="285" y="230" text-anchor="middle">READY</text>
+  <rect class="box ctx" x="500" y="200" width="130" height="50" rx="10"/><text class="title" x="565" y="230" text-anchor="middle">CURRENT</text>
+  <rect class="box" x="720" y="200" width="140" height="50" rx="10"/><text class="title" x="790" y="230" text-anchor="middle">TERMINATED</text>
+  <rect class="box" x="360" y="80" width="130" height="50" rx="10"/><text class="title" x="425" y="110" text-anchor="middle">SLEEPING</text>
+  <rect class="box" x="360" y="330" width="130" height="50" rx="10"/><text class="title" x="425" y="360" text-anchor="middle">BLOCKED</text>
+
+  <path class="wire" d="M130,225 L218,225" marker-end="url(#pr-ah)"/><text class="mono" x="174" y="217" text-anchor="middle">create</text>
+  <path class="wire" d="M350,215 L498,215" marker-end="url(#pr-ah)"/><text class="mono" x="425" y="208" text-anchor="middle">dispatch</text>
+  <path class="wire" d="M500,237 L352,237" marker-end="url(#pr-ah)"/><text class="mono" x="425" y="256" text-anchor="middle">preempt / yield</text>
+  <path class="wire" d="M630,225 L718,225" marker-end="url(#pr-ah)"/><text class="mono" x="674" y="217" text-anchor="middle">exit/fault</text>
+
+  <path class="wire" d="M545,198 L476,132" marker-end="url(#pr-ah)"/><text class="mono" x="525" y="155">sleep_ms / sleep_ticks</text>
+  <path class="wire" d="M374,132 L305,198" marker-end="url(#pr-ah)"/><text class="mono" x="330" y="155" text-anchor="end">timer: time is up</text>
+  <path class="wire" d="M545,252 L476,328" marker-end="url(#pr-ah)"/><text class="mono" x="525" y="300">receive / console_getc</text>
+  <path class="wire" d="M374,328 L305,252" marker-end="url(#pr-ah)"/><text class="mono" x="330" y="300" text-anchor="end">message sent / key typed</text>
+
+  <path class="wire dash" d="M285,198 C285,20 785,20 785,198" marker-end="url(#pr-ah)"/><text class="mono" x="535" y="56" text-anchor="middle">kill</text>
+  <path class="wire dash" d="M490,105 C640,105 770,130 785,198" marker-end="url(#pr-ah)"/><text class="mono" x="650" y="100" text-anchor="middle">kill</text>
+  <path class="wire dash" d="M490,355 C640,355 770,320 785,252" marker-end="url(#pr-ah)"/><text class="mono" x="650" y="372" text-anchor="middle">kill</text>
+  <path class="wire" d="M790,252 C790,470 75,470 75,252" marker-end="url(#pr-ah)"/><text class="mono" x="430" y="438" text-anchor="middle">process_reap: stack and heap freed</text>
+</svg>
+</div>
+<figcaption>The twelve 1s of the <code>legal</code> table. Solid arrows are the normal life of a process; dashed arrows are <code>process_kill</code> on a process that is not running. A running process that is killed goes through <code>process_exit</code>, the CURRENT &rarr; TERMINATED arrow.</figcaption>
+</figure>
+
+<h3>process_set_state</h3>
+<p><a data-ref="src/process.c#process_set_state"></a> is the one function that changes a state. It looks the move up in <code>legal</code>; if the entry is 0 it prints a message such as <code>[proc] illegal transition READY -&gt; BLOCKED for pid 3</code> and returns <code>SYSERR</code> without changing anything.</p>
+<pre data-src="src/process.c#process_set_state"></pre>
+<p>The check is a safety net for kernel bugs, not for users: every caller in this kernel only makes legal moves, so the message never appears in a normal run. Callers ignore the return value. Two places set <code>state</code> directly, on purpose: <code>process_init</code> makes pid 0 CURRENT (there is no "before" state at boot), and <code>process_create</code> writes <code>PR_FREE</code> back after its <code>memset</code> so that the following <code>process_set_state(p, PR_READY)</code> is checked as FREE &rarr; READY.</p>
+<div class="callout why"><b>Why a table instead of if-statements</b><p>The rules are in one place and are the same rules the state diagram shows. Adding a state means adding a row and a column; a wrong move anywhere in the kernel is caught at the moment it happens, with the pid and both state names, instead of showing up later as a process that runs after it was killed.</p></div>
+
+<h2>process_create, step by step</h2>
+<p><a data-ref="src/process.c#process_create"></a> makes a new READY process. It returns the new pid, or <code>SYSERR</code>.</p>
+<pre data-src="src/process.c#process_create"></pre>
+<ol>
+  <li><b>Check the arguments.</b> <code>entry</code> must not be NULL, and the priority must be 1 to 31 (<code>PRIO_MIN + 1</code> to <a data-ref="src/process.h#PRIO_MAX"></a>): 0 is reserved for the null process. A stack size of 0 means <a data-ref="src/process.h#DEFAULT_STACK_SIZE"></a>, 8192 bytes. The shell's <code>spawn</code> always passes 0.</li>
+  <li><b>Interrupts off.</b> <a data-ref="src/interrupt.h#irq_save"></a> disables interrupts and remembers whether they were on. From here to <code>irq_restore</code> no timer tick can switch processes, so nobody sees a half-built PCB.</li>
+  <li><b>Reap first.</b> <a data-ref="src/process.c#process_reap"></a> turns every TERMINATED slot back into FREE. Normally the null process does this, but if the CPU is always busy the null process never runs, and without this call the table could fill up with dead processes.</li>
+  <li><b>Find a slot.</b> The first FREE entry from index 1 up. Index 0 is the null process.</li>
+  <li><b>Allocate the stack.</b> <a data-ref="src/memory.c#stack_alloc"></a> rounds the size up to whole 4 KB slots and returns the lowest address, or NULL. The condition <code>p ? stack_alloc(stack_size) : NULL</code> means one test, <code>if (!stack)</code>, covers both failures: no free slot in the table, or no room in the stack pool. Either way interrupts are restored and <code>SYSERR</code> returned, and the shell prints "could not create ... (table or stack memory full)".</li>
+  <li><b>Fill in the PCB.</b> <code>memset</code> clears every field, including a stale message queue and <code>cpu_ticks</code> from the previous user of the slot; the pid is written back. Name, entry, argument, both priorities, stack base and the rounded size (<code>STACK_ROUND</code>) are set.</li>
+  <li><b>Write the canary.</b> <a data-ref="src/process.h#STACK_CANARY"></a>, <code>0xDEADBEEF</code>, goes into the lowest 4 bytes of the stack. A stack that overflows grows down into it first. <a data-ref="src/process.c#process_stack_ok"></a> compares it, and <code>ps</code> shows <code>SMASHED</code> if it changed.</li>
+  <li><b>Build the first frame</b> (next section), store the resulting stack pointer in <code>p-&gt;sp</code>.</li>
+  <li><b>Make it READY</b> with <code>process_set_state(p, PR_READY)</code>, a checked FREE &rarr; READY move.</li>
+  <li><b>Maybe run it now.</b> <a data-ref="src/scheduler.c#sched_check_preempt"></a> calls <code>resched</code> if some READY process (in practice the new one) has a higher priority than the caller. Then <code>irq_restore</code> and return the pid.</li>
+</ol>
+
+<h3>The initial stack frame</h3>
+<p>A new process has never run, so it has never called <code>ctxsw</code>. But the scheduler starts every process the same way, by calling <code>ctxsw(&amp;old-&gt;sp, next-&gt;sp)</code>, and <code>ctxsw</code> ends by popping five values and executing <code>ret</code>. So <code>process_create</code> writes, by hand, exactly what <code>ctxsw</code> would have left on the stack if the process had switched away from just before its first instruction.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 760 350" role="img" aria-label="Initial stack frame built by process_create">
+  <defs><marker id="pf-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text class="small" x="40" y="22">higher addresses</text>
+  <text class="mono" x="40" y="44">stack_base + stack_size (top, exclusive)</text>
+  <rect class="box" x="40" y="54" width="260" height="34"/><text class="mono" x="52" y="76">0</text><text class="small" x="320" y="76">fake return address for proc_bootstrap</text>
+  <rect class="box ctx" x="40" y="88" width="260" height="34"/><text class="mono" x="52" y="110">&amp;proc_bootstrap</text><text class="small" x="320" y="110">popped by ctxsw's ret: where the process starts</text>
+  <rect class="box" x="40" y="122" width="260" height="34"/><text class="mono" x="52" y="144">0   ebp</text><text class="small" x="320" y="144">popl %ebp</text>
+  <rect class="box" x="40" y="156" width="260" height="34"/><text class="mono" x="52" y="178">0   ebx</text><text class="small" x="320" y="178">popl %ebx</text>
+  <rect class="box" x="40" y="190" width="260" height="34"/><text class="mono" x="52" y="212">0   esi</text><text class="small" x="320" y="212">popl %esi</text>
+  <rect class="box" x="40" y="224" width="260" height="34"/><text class="mono" x="52" y="246">0   edi</text><text class="small" x="320" y="246">popl %edi</text>
+  <rect class="box ctx" x="40" y="258" width="260" height="34"/><text class="mono" x="52" y="280">0x002   eflags</text><text class="small" x="320" y="280">popfl: IF = 0, bit 1 set</text>
+  <path class="wire" d="M640,275 L304,275" marker-end="url(#pf-ah)"/><text class="mono" x="520" y="268">p-&gt;sp</text>
+  <text class="small" x="40" y="314">... unused stack (about 8 KB) ...</text>
+  <text class="mono" x="40" y="336">stack_base: 0xDEADBEEF canary (lowest address)</text>
+</svg>
+</div>
+<figcaption>Seven words at the top of a new stack. <code>ctxsw</code> pops them from the bottom up: EFLAGS, edi, esi, ebx, ebp, then <code>ret</code> jumps to <code>proc_bootstrap</code>.</figcaption>
+</figure>
+<dl class="defs">
+  <dt><code>0</code>, the fake return address</dt>
+  <dd>After <code>ret</code> pops <code>proc_bootstrap</code>, <code>esp</code> points at this word. A C function expects its return address at <code>[esp]</code> on entry, so <code>proc_bootstrap</code> sees a normal call frame with a return address of 0. It never returns (it ends in <code>process_exit</code>, which is <code>noreturn</code>), so the 0 is never used; if it ever were, the jump to address 0 would be an obvious crash rather than a silent one.</dd>
+  <dt><code>proc_bootstrap</code></dt>
+  <dd>The return address <code>ctxsw</code>'s final <code>ret</code> consumes. Every process starts here, not in its own entry function.</dd>
+  <dt><code>ebp</code>, <code>ebx</code>, <code>esi</code>, <code>edi</code> = 0</dt>
+  <dd>The callee-saved registers <code>ctxsw</code> restores. A fresh process has no values to restore, so zeros are fine; <code>ebp</code> = 0 also ends the frame-pointer chain, which is what a debugger expects at the outermost frame.</dd>
+  <dt>EFLAGS = <code>0x002</code></dt>
+  <dd>Bit 1 of EFLAGS is reserved and always reads as 1, so <code>0x002</code> is "all flags clear". In particular IF (bit 9, <code>0x200</code>) is 0: the process starts with interrupts <b>disabled</b>.</dd>
+</dl>
+
+<h3>proc_bootstrap, and why IF starts at 0</h3>
+<pre data-src="src/process.c#proc_bootstrap"></pre>
+<p><code>ctxsw</code> is always called from <a data-ref="src/scheduler.c#resched"></a>, and <code>resched</code> always runs with interrupts off: inside the timer interrupt (an interrupt gate clears IF), or inside an <code>irq_save</code> section. So every EFLAGS that <code>ctxsw</code> ever saves has IF = 0, and every process that resumes from <code>ctxsw</code> resumes with interrupts off. It is the code it returns into that turns them back on: the <code>irq_restore</code> at the end of <code>yield</code>, <code>sleep_ticks</code> or <code>receive</code>, or the <code>iret</code> at the end of an interrupt. The hand-made frame follows the same rule, so a new process also arrives with IF = 0, and the scheduler's switch is never interrupted half-way. A new process has no caller to return into, so the first thing <code>proc_bootstrap</code> does is that job itself: <a data-ref="src/interrupt.h#irq_enable"></a>, a single <code>sti</code>. Then it calls <code>current-&gt;entry(current-&gt;arg)</code>. If the entry function returns, <code>process_exit</code> ends the process cleanly, so a demo program can simply return when it is done.</p>
+<p>In the built kernel, <code>proc_bootstrap</code> compiles to <code>push %ebp; mov %esp,%ebp; sub $0x14,%esp; sti</code>, then loads <code>current</code>, pushes <code>arg</code> (PCB offset <code>0x28</code>) and calls through <code>entry</code> (offset <code>0x24</code>), then <code>call process_exit</code>.</p>
+
+<h3>The sched_check_preempt at the end</h3>
+<p>The scheduler's rule is "the highest-priority READY process runs". Creating a process can break that rule at once, if the new process outranks its creator, so <code>process_create</code> asks <a data-ref="src/scheduler.c#sched_check_preempt"></a>, which calls <code>resched</code> only on a <em>strictly</em> higher priority. When the shell (priority 31) creates a demo, nothing happens: no demo can outrank it. The new process runs only once the shell blocks for the next line of input, which is why <code>created 'hog' pid 3 priority 10</code> and the prompt are printed before the hog's first line.</p>
+<p>At boot it matters: <code>kmain</code>, as the null process with priority 0, creates the shell with priority 31. The check switches to the shell right there, inside <code>process_create</code>; <code>proc_bootstrap</code> turns interrupts on and the shell prints its banner. <code>kmain</code> continues only after the shell blocks waiting for input. It resumes inside <code>process_create</code> with interrupts off (the IF = 0 its own <code>ctxsw</code> saved), so its next statement is a plain <code>irq_enable()</code> that turns them on for good before it enters the idle loop; the comment above that line in <a href="source.html#src/kernel.c:31-38"><code>src/kernel.c</code></a> describes exactly this order.</p>
+
+<h2>Ending a process</h2>
+<h3>process_exit</h3>
+<pre data-src="src/process.c#process_exit"></pre>
+<p><a data-ref="src/process.c#process_exit"></a> ends the calling process. It disables interrupts and deliberately never restores them, marks <code>current</code> TERMINATED (the legal CURRENT &rarr; TERMINATED move) and calls <code>resched</code>. Because the old process is no longer CURRENT, <code>resched</code> does not consider keeping it: it picks the best READY process and switches to it. <code>ctxsw</code> still saves the dying process's registers on its stack, but nothing will ever load them, since <code>pick_next</code> only picks READY processes. The <code>for (;;) hlt</code> after it is unreachable; it is there so the function really cannot return, as its <code>__attribute__((noreturn))</code> in <code>process.h</code> promises the compiler.</p>
+<p>A process exits this way when its entry function returns (via <code>proc_bootstrap</code>), or when it is killed while running. A CPU exception ends a process by the same two steps, written out in <a data-ref="src/interrupt.c#exception_handler"></a>.</p>
+
+<h3>process_kill</h3>
+<pre data-src="src/process.c#process_kill"></pre>
+<ul>
+  <li><b>pid 0 is refused</b> by the first test (<code>pid &lt;= 0</code>), like out-of-range pids: killing the null process would leave the scheduler with nothing to run when everything else waits.</li>
+  <li><b>A FREE or already TERMINATED slot</b> returns <code>SYSERR</code>.</li>
+  <li><b>The caller itself</b> (<code>p == current</code>) goes to <code>process_exit</code>, which never returns. The <code>irq_restore</code> that would follow is skipped, which is harmless because the process is gone.</li>
+  <li><b>Any other process</b> is READY, BLOCKED or SLEEPING, since only one process is CURRENT. It is not running and holds no CPU state that needs cleaning up, so marking it TERMINATED is enough: <code>pick_next</code> will never choose it again, and its memory is freed by the reaper.</li>
+</ul>
+<p>The shell adds one more rule: <code>kill</code> with the shell's own pid prints "the shell cannot kill itself" without calling <code>process_kill</code>. Real output:</p>
+<pre data-lang="sh">
+kacchiOS&gt; kill 3
+killed pid 3
+kacchiOS&gt; kill 0
+cannot kill pid 0
+kacchiOS&gt; kill 1
+the shell cannot kill itself
+</pre>
+
+<h3>process_reap, and why freeing is deferred</h3>
+<pre data-src="src/process.c#process_reap"></pre>
+<p><a data-ref="src/process.c#process_reap"></a> walks slots 1 to 15. For each TERMINATED process it frees every heap block the process still owns (<a data-ref="src/memory.c#kfree_all"></a>; <code>kmalloc</code> records the owner pid in each block), returns the stack slots (<a data-ref="src/memory.c#stack_free"></a>), drops queued messages, and makes the slot FREE with the legal TERMINATED &rarr; FREE move. It returns how many it reaped.</p>
+<p>Ending and freeing are separate because a process that is exiting is still running <em>on its own stack</em>: <code>process_exit</code> calls <code>resched</code>, which calls <code>ctxsw</code>, which pushes registers onto that stack. Freeing it there would hand the memory back while it is in use. The reaper always runs on someone else's stack, in the null process's idle loop or at the start of <code>process_create</code>, when the dead process cannot be <code>current</code>. That is also why <code>ps</code> rarely shows a TERMINATED row: the null process reaps as soon as the CPU is idle. In the run above, <code>ps</code> right after <code>kill 3</code> no longer lists pid 3.</p>
+<div class="callout tip"><b>Watch the leak being reclaimed</b><p><code>run mem</code> allocates three blocks and exits while still owning one. After it ends, <code>mem</code> shows 0 bytes used: <code>kfree_all</code> in the reaper took it back. See <a href="memory.html">heap allocator</a>.</p></div>
+
+<h2>Utility functions</h2>
+<table>
+<thead><tr><th>Function</th><th>Returns</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><a data-ref="src/process.c#getpid"></a></td><td><code>current-&gt;pid</code></td><td>The caller's own pid.</td></tr>
+<tr><td><a data-ref="src/process.c#process_get"></a></td><td>PCB pointer, or NULL</td><td>NULL when the pid is out of range or the slot is FREE. A TERMINATED process is still returned, so callers that care check for it (<code>send</code>, <code>process_set_priority</code>).</td></tr>
+<tr><td><a data-ref="src/process.c#process_get_state"></a></td><td>The state</td><td><code>PR_FREE</code> for an out-of-range pid, so "no such process" and "empty slot" look the same.</td></tr>
+<tr><td><a data-ref="src/process.c#process_state_name"></a></td><td><code>"READY"</code> etc.</td><td>From <a data-ref="src/process.c#state_names"></a>; <code>"?"</code> for a value past <code>PR_NSTATES</code>.</td></tr>
+<tr><td><a data-ref="src/process.c#process_get_name"></a></td><td>The name, or NULL</td><td>Uses <code>process_get</code>.</td></tr>
+<tr><td><a data-ref="src/process.c#process_get_priority"></a></td><td>Effective <code>prio</code>, or <code>SYSERR</code></td><td>The aged value, not <code>base_prio</code>.</td></tr>
+<tr><td><a data-ref="src/process.c#process_set_priority"></a></td><td><code>OK</code> or <code>SYSERR</code></td><td>Refuses pid 0, priorities outside 1 to 31, and FREE or TERMINATED processes. Sets <code>base_prio</code> and <code>prio</code> together, which also cancels any aging bonus, then calls <code>sched_check_preempt</code>: raising a READY process above the caller, or lowering the caller below a READY process, switches at once. Behind the <code>prio</code> command.</td></tr>
+<tr><td><a data-ref="src/process.c#process_count"></a></td><td>Slots not FREE</td><td>Includes the null process and any not-yet-reaped TERMINATED ones. Shown by <code>stats</code>.</td></tr>
+<tr><td><a data-ref="src/process.c#process_stack_ok"></a></td><td>1 if the canary is intact</td><td>Also 1 for a missing process and for the null process, which has no canary (<code>stack_base</code> is NULL).</td></tr>
+<tr><td><a data-ref="src/process.c#process_print_table"></a></td><td>nothing</td><td>Prints the <code>ps</code> table, below.</td></tr>
+</tbody>
+</table>
+<pre data-src="src/process.c#process_print_table"></pre>
+<p>Real <code>ps</code> output from QEMU, taken while a counter slept, a hog with priority 5 waited for the CPU and a listener waited for a message:</p>
+<pre data-lang="sh">
+kacchiOS&gt; run counter
+created 'counter' pid 2 priority 10
+kacchiOS&gt; run hog 5
+created 'hog' pid 3 priority 5
+kacchiOS&gt; run listener
+created 'listener' pid 4 priority 10
+kacchiOS&gt; ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     50          ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    counter         SLEEPING    10    10    0           ok      0
+3    hog             READY       5     5     70          ok      0
+4    listener        BLOCKED     10    10    0           ok      0
+</pre>
+<ul>
+  <li>The shell is always CURRENT in its own <code>ps</code>: it is the process printing the table.</li>
+  <li>CPU ticks count timer interrupts that arrived while the process was running. The counter and the listener show 0: they run for much less than 10 ms at a time, so a tick almost never lands while they are running. The shell's single tick over several seconds shows the same thing. The hog, which never waits, collects nearly all of them.</li>
+  <li>PRIO equals BASE for every process here. The hog has been READY a while, but each aging step gives it +1 only until it next runs, and it runs every time the others wait. A raised <code>prio</code> never interrupts a quantum by itself; it counts at the next scheduling decision. Run <code>run aging</code> and <code>ps</code> quickly to catch a PRIO above BASE.</li>
+  <li>The MSGS column is <code>msg_count</code>. After eight <code>send 3 n</code> commands to a hog that never calls <code>receive</code>, <code>ps</code> showed <code>3    hog             READY       10    10    168         ok      8</code> and the ninth send failed.</li>
+</ul>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="ipc.html">Message passing (IPC)</a>: <code>send</code>, <code>receive</code>, <code>try_receive</code>.</li>
+  <li><a href="scheduler.html">scheduler</a>: <code>resched</code>, <code>pick_next</code>, aging and the quantum.</li>
+  <li><a href="ctxsw.html">context switch</a>: the assembly that consumes the frame built here.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a>: a preemption, register by register, including the first run of a new process.</li>
+  <li><a href="stacks.html">stack allocator</a> and <a href="memory.html">heap allocator</a>: what <code>process_create</code> and <code>process_reap</code> call.</li>
+  <li><a href="kernel-shell.html">kmain and shell</a>: the null process loop and the commands that call these functions.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

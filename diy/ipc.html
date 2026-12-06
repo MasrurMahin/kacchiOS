@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Message passing (IPC) — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Message passing (IPC)</h1>
+<p class="tagline">Each process has a queue of up to eight small messages; <code>send</code> adds one and wakes a waiting receiver, <code>receive</code> blocks until one is there.</p>
+<p class="hatnote">The code is the last part of <a href="process.html">src/process.c</a>. Blocking and waking rely on the states and the scheduler described there and on <a href="scheduler.html">scheduler</a>.</p>
+
+<aside class="infobox" data-file="src/process.c" data-title="IPC" data-context="demo_producer, demo_consumer, demo_listener, the send command">
+  <span data-row="Functions"><code>send</code>, <code>receive</code>, <code>try_receive</code></span>
+  <span data-row="Message">two <code>int32_t</code>: value and sender pid</span>
+  <span data-row="Queue">8 per process (<code>MSGQ_LEN</code>), FIFO</span>
+  <span data-row="Tests"><a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a> (<code>run ipc</code>, <code>run listener</code>, <code>send 2 42</code>)</span>
+</aside>
+
+<p class="lead">Processes in kacchiOS share one address space, so they could talk through global variables. But then a reader has to poll, and the two sides need to agree on who may touch the data when. <b>Message passing</b> packages both problems into two calls: the sender hands the kernel a value, the kernel stores it in the receiver's PCB, and a receiver that has nothing to read is put to sleep in the BLOCKED state until something arrives. This is the XINU style of IPC: messages are addressed to a pid, they are tiny, and there are no channels or mailboxes to create first.</p>
+
+<h2>The message and the queue</h2>
+<p>A message is a <a data-ref="src/process.h#message_t"></a>: the value, and the pid of the process that sent it. The kernel fills in <code>sender</code> itself from <code>current</code>, so a receiver can trust it.</p>
+<pre data-src="src/process.h#message_t"></pre>
+<p>Every <a data-ref="src/process.h#pcb_t"></a> ends with a <b>circular queue</b> of <a data-ref="src/process.h#MSGQ_LEN"></a> messages:</p>
+<pre data-lang="c">
+message_t msgq[MSGQ_LEN];   /* MSGQ_LEN is 8 */
+uint32_t msg_head;          /* index of the oldest message */
+uint32_t msg_count;         /* how many are waiting, 0..8 */
+</pre>
+<p>Instead of a head and a tail, the queue keeps the head and a count. The next free slot, the tail, is <code>(msg_head + msg_count) % MSGQ_LEN</code>. With a head and a tail alone, "empty" and "full" both look like <code>head == tail</code>; with a count there is no ambiguity, and all eight slots can be used.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 760 170" role="img" aria-label="Circular message queue with head 6 and count 3">
+  <defs><marker id="iq-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <g>
+    <rect class="box" x="40" y="60" width="80" height="44"/><text class="mono" x="80" y="87" text-anchor="middle">[0] 36</text>
+    <rect class="box" x="120" y="60" width="80" height="44"/><text class="small" x="160" y="87" text-anchor="middle">free</text>
+    <rect class="box" x="200" y="60" width="80" height="44"/><text class="small" x="240" y="87" text-anchor="middle">free</text>
+    <rect class="box" x="280" y="60" width="80" height="44"/><text class="small" x="320" y="87" text-anchor="middle">free</text>
+    <rect class="box" x="360" y="60" width="80" height="44"/><text class="small" x="400" y="87" text-anchor="middle">free</text>
+    <rect class="box" x="440" y="60" width="80" height="44"/><text class="small" x="480" y="87" text-anchor="middle">free</text>
+    <rect class="box ctx" x="520" y="60" width="80" height="44"/><text class="mono" x="560" y="87" text-anchor="middle">[6] 16</text>
+    <rect class="box ctx" x="600" y="60" width="80" height="44"/><text class="mono" x="640" y="87" text-anchor="middle">[7] 25</text>
+  </g>
+  <path class="wire" d="M560,28 L560,58" marker-end="url(#iq-ah)"/><text class="mono" x="560" y="22" text-anchor="middle">msg_head = 6 (next receive)</text>
+  <path class="wire" d="M160,140 L160,106" marker-end="url(#iq-ah)"/><text class="mono" x="160" y="158" text-anchor="middle">tail = (6 + 3) % 8 = 1 (next send)</text>
+  <text class="small" x="700" y="87">count = 3</text>
+  <path class="wire dash" d="M680,112 C720,150 20,150 40,112" marker-end="url(#iq-ah)"/>
+</svg>
+</div>
+<figcaption>Three messages waiting, oldest first: 16 in slot 6, 25 in slot 7, then 36 wrapped round to slot 0. The next <code>send</code> writes slot 1; the next <code>receive</code> reads slot 6.</figcaption>
+</figure>
+<p><a data-ref="src/process.c#process_create"></a> clears the queue with the rest of the PCB, and <a data-ref="src/process.c#process_reap"></a> sets <code>msg_count</code> to 0, so messages left for a process that ended are discarded with it.</p>
+
+<h2>send</h2>
+<pre data-src="src/process.c#send"></pre>
+<p><a data-ref="src/process.c#send"></a> runs with interrupts off from start to end, so the queue cannot change under it. It returns <code>SYSERR</code> in four cases, all checked in one <code>if</code>:</p>
+<table>
+<thead><tr><th>Case</th><th>Test</th><th>Why it is refused</th></tr></thead>
+<tbody>
+<tr><td>Bad pid</td><td><code>process_get</code> returns NULL: pid below 0, above 15, or a FREE slot</td><td>Nobody to deliver to.</td></tr>
+<tr><td>The null process</td><td><code>pid == 0</code></td><td>pid 0 never calls <code>receive</code>, so the message would be lost.</td></tr>
+<tr><td>Terminated</td><td><code>p-&gt;state == PR_TERMINATED</code></td><td>It will never call <code>receive</code> again; the slot is waiting for the reaper.</td></tr>
+<tr><td>Full</td><td><code>p-&gt;msg_count == MSGQ_LEN</code></td><td>No room. <code>send</code> never waits for space; the caller decides what to do (the producer demo retries every 10 ms).</td></tr>
+</tbody>
+</table>
+<p>Otherwise it writes the message at the tail, records <code>current-&gt;pid</code> as the sender, and increments the count. Then the important part:</p>
+<ul>
+  <li><b>If the receiver is BLOCKED</b>, it is probably waiting in <code>receive</code>, so <code>send</code> makes it READY (the legal BLOCKED &rarr; READY move).</li>
+  <li>It then calls <a data-ref="src/scheduler.c#sched_check_preempt"></a>. If the receiver, now READY, has a strictly higher priority than the sender, the sender is preempted on the spot and the receiver runs before <code>send</code> even returns. With equal or lower priority the sender keeps the CPU, and the receiver runs at the next scheduling decision.</li>
+</ul>
+<p>Any other process can be a target, including the sender itself and the shell. The shell never calls <code>receive</code>, so a message to it just sits there: after <code>send 1 5</code>, <code>ps</code> shows a 1 in the shell's MSGS column. <code>send 0 9</code> is refused with <code>send failed (no such process or its queue is full)</code>.</p>
+
+<h2>try_receive</h2>
+<pre data-src="src/process.c#try_receive"></pre>
+<p><a data-ref="src/process.c#try_receive"></a> is the non-blocking half. With interrupts off it checks the caller's own queue; if it is empty it returns <code>SYSERR</code> at once. Otherwise it copies the oldest message, advances <code>msg_head</code> (wrapping with <code>% MSGQ_LEN</code>), decrements the count, restores interrupts, and only then writes the value and sender through the two pointers, either of which may be NULL. Messages come out in the order they went in (FIFO).</p>
+<p>It always reads <code>current</code>'s queue: a process can only receive its own messages.</p>
+
+<h2>receive and its loop</h2>
+<pre data-src="src/process.c#receive"></pre>
+<p><a data-ref="src/process.c#receive"></a> returns the next message's value, waiting as long as it takes. With interrupts off it tries <code>try_receive</code>. If the queue is empty it marks itself BLOCKED and calls <a data-ref="src/scheduler.c#resched"></a>, which switches to another process. The calling process stops right there, inside <code>resched</code>. When something makes it READY and the scheduler picks it, <code>resched</code> returns and the <code>while</code> tries again.</p>
+<p>(The nested <code>irq_save</code> inside <code>try_receive</code> is harmless: interrupts are already off, so its <code>irq_restore</code> leaves them off.)</p>
+<div class="callout why"><b>Why a loop and not a single check</b><p>Being woken up does not prove that a message is there. BLOCKED is one state shared by two kinds of waiting: <code>receive</code>, and <a data-ref="src/serial.c#console_getc"></a>, where the shell waits for a key. <code>send</code> wakes <em>any</em> BLOCKED target, and <a data-ref="src/serial.c#serial_irq"></a> wakes whatever process <a data-ref="src/serial.c#rx_waiter"></a> points to if it is BLOCKED, without knowing why it blocked. <code>rx_waiter</code> is a PCB pointer that is only cleared by the next serial interrupt, so if its slot were reused by a process that later blocks in <code>receive</code>, a keypress would wake that process with no message. Each waiter therefore re-checks its own condition after every wakeup and blocks again if it is not met: <code>receive</code> loops on <code>try_receive</code>, and <code>console_getc</code> loops on <code>rx_head == rx_tail</code>. This is the same rule as for condition variables in user-space threads.</p></div>
+<p>The interrupts-off section also closes the classic "lost wakeup" gap. Between finding the queue empty and becoming BLOCKED no timer tick can switch to a sender, so a message can never arrive in a moment when the receiver has looked but is not yet marked as waiting.</p>
+
+<h2>The producer and consumer demo</h2>
+<p><code>run ipc</code> creates two processes with the same priority (10 unless given): a consumer that receives five messages and prints each, and a producer that sends 1, 4, 9, 16 and 25 to the consumer's pid, sleeping 200 ms after each. The consumer's pid is passed to the producer as its <code>void*</code> argument.</p>
+<pre data-src="src/shell.c#demo_consumer"></pre>
+<pre data-src="src/shell.c#demo_producer"></pre>
+<p>Real output from QEMU:</p>
+<pre data-lang="sh">
+kacchiOS&gt; run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS&gt; [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+[producer 3] sent 4 to pid 2
+[consumer 2] got 4 from pid 3
+[producer 3] sent 9 to pid 2
+[consumer 2] got 9 from pid 3
+[producer 3] sent 16 to pid 2
+[consumer 2] got 16 from pid 3
+[producer 3] sent 25 to pid 2
+[consumer 2] got 25 from pid 3
+[consumer 2] done
+</pre>
+<p>The "sent" line always comes before the matching "got" line, even though the consumer was waiting first. The diagram shows why.</p>
+
+<figure class="diagram">
+<div class="dia-scroll"><svg id="ipc-seq" viewBox="0 0 880 560" role="img" aria-label="Sequence diagram of the producer and consumer exchanging one message"></svg></div>
+<figcaption>One round of <code>run ipc</code>. Arrows between lanes are a CPU handover (<code>resched</code> and <code>ctxsw</code>) or a message; boxes are work a process does while it holds the CPU. Rounds 2 to 5 repeat from "timer wakes producer".</figcaption>
+</figure>
+<ol>
+  <li>The shell (priority 31) creates both processes. Neither outranks it, so both wait READY while the shell prints its prompt and blocks in <code>console_getc</code>.</li>
+  <li><code>resched</code> scans from pid 2 upward. Consumer and producer tie at 10, so the first one found, the consumer, runs first.</li>
+  <li>The consumer calls <code>receive</code>; its queue is empty, so it becomes BLOCKED and the producer runs.</li>
+  <li>The producer's <code>send(2, 1)</code> queues the message and makes the consumer READY. <code>sched_check_preempt</code> sees equal priorities, which is not enough to preempt, so the producer keeps the CPU and prints "sent 1".</li>
+  <li><code>sleep_ms(200)</code> puts the producer to SLEEPING for 20 ticks. Now the consumer runs: <code>resched</code> returns inside its <code>receive</code>, the loop's <code>try_receive</code> finds the message, and it prints "got 1 from pid 3".</li>
+  <li>The consumer's next <code>receive</code> blocks again. Nobody is READY except the null process, which halts the CPU until the next interrupt.</li>
+  <li>Twenty ticks later <code>sched_tick</code> makes the producer READY. Because a sleeper woke in this tick, <code>sched_tick</code> calls <code>sched_check_preempt</code> (or <code>resched</code>, if the null process's quantum just ran out); the producer outranks the null process, so it runs and sends the next value.</li>
+</ol>
+<p>After five rounds the consumer prints "done" and returns, which ends it via <code>process_exit</code>; the producer ends after its last sleep. The null process reaps both.</p>
+<div class="callout tip"><b>Killing the consumer stops the producer</b><p><code>send</code> returns the same <code>SYSERR</code> for "queue full" and "no such process", so after a failed send the producer looks the consumer up itself (<a href="source.html#src/shell.c:57-64"><code>src/shell.c</code></a>). If <code>process_get</code> returns NULL or the state is TERMINATED, it prints that the consumer is gone and returns; otherwise the queue was full, and it sleeps 10 ms and retries. Real output:</p></div>
+<pre data-lang="sh">
+kacchiOS&gt; kill 2
+killed pid 2
+kacchiOS&gt; [producer 3] consumer 2 is gone, stopping
+</pre>
+
+<h2>The listener and the send command</h2>
+<p><code>run listener</code> starts a process that receives forever and prints each message. The shell's <code>send &lt;pid&gt; &lt;n&gt;</code> calls <code>send</code> with the shell as the sender and prints <code>sent</code>, or <code>send failed (no such process or its queue is full)</code> for any of the three errors.</p>
+<pre data-src="src/shell.c#demo_listener"></pre>
+<p>Real output:</p>
+<pre data-lang="sh">
+kacchiOS&gt; run listener
+created 'listener' pid 2 priority 10
+kacchiOS&gt; send 2 42
+sent
+kacchiOS&gt; [listener 2] message 42 from pid 1
+send 2 7
+sent
+kacchiOS&gt; [listener 2] message 7 from pid 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     563         ok      0
+1    shell           CURRENT     31    31    2           ok      0
+2    listener        BLOCKED     10    10    0           ok      0
+kacchiOS&gt; send 9 1
+send failed (no such process or its queue is full)
+kacchiOS&gt; send 99 1
+send failed (no such process or its queue is full)
+</pre>
+<p>The listener's line appears after the next prompt. <code>send</code> makes the listener READY, but at priority 10 it cannot preempt the shell at 31; it runs only when the shell blocks for the next key. (The words <code>send 2 7</code> and <code>ps</code> after the listener's line are the test script's typing, echoed by the shell.) Between messages the listener is BLOCKED, as <code>ps</code> shows. <code>send 9 1</code> fails because slot 9 is FREE; <code>send 99 1</code> because 99 is out of range.</p>
+
+<h3>Filling a queue</h3>
+<p>A process that never receives shows the full case. Here the target is a CPU hog (pid 3), which does not call <code>receive</code>:</p>
+<pre data-lang="sh">
+kacchiOS&gt; send 3 8
+sent
+kacchiOS&gt; send 3 9
+send failed (no such process or its queue is full)
+kacchiOS&gt; ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     705         ok      0
+1    shell           CURRENT     31    31    3           ok      0
+2    listener        BLOCKED     10    10    0           ok      0
+3    hog             READY       10    10    168         ok      8
+</pre>
+<p>Sends 1 to 8 succeeded; the ninth found <code>msg_count == 8</code>.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="process.html">src/process.c: process manager</a>: the PCB, the states and the <code>legal</code> table that <code>send</code> and <code>receive</code> use.</li>
+  <li><a href="scheduler.html">scheduler</a>: <code>resched</code> and <code>sched_check_preempt</code>, which decide who runs after a wakeup.</li>
+  <li><a href="serial.html">serial console</a>: <code>console_getc</code>, the other way to be BLOCKED.</li>
+  <li><a href="shell-commands.html">Shell commands</a>: <code>run ipc</code>, <code>run listener</code>, <code>send</code>.</li>
+</ul>
+</article>
+<script>
+(() => {
+  const svg = document.getElementById("ipc-seq");
+  const NS = "http://www.w3.org/2000/svg";
+  const lanes = { shell: [90, "shell (1), prio 31"], cons: [290, "consumer (2), 10"], prod: [490, "producer (3), 10"], nul: [670, "null (0), 0"], timer: [820, "timer"] };
+  const el = (tag, attrs, text) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text) n.textContent = text;
+    return n;
+  };
+  const defs = el("defs", {});
+  const marker = el("marker", { id: "ipc-ah", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+  marker.append(el("path", { class: "arrowhead", d: "M0,0 L10,5 L0,10 z" }));
+  defs.append(marker);
+  svg.append(defs);
+  for (const [x, name] of Object.values(lanes)) {
+    svg.append(el("rect", { class: "box ctx", x: x - 72, y: 10, width: 144, height: 30, rx: 8 }));
+    svg.append(el("text", { class: "title", x, y: 30, "text-anchor": "middle" }, name));
+    svg.append(el("line", { class: "wire dash", x1: x, y1: 40, x2: x, y2: 550 }));
+  }
+  const rows = [
+    ["shell", null, "create consumer, producer: both READY"],
+    ["shell", null, "prompt; console_getc: BLOCKED"],
+    ["shell", "cons", "resched: first READY at 10 after pid 1", true],
+    ["cons", null, "receive: queue empty → BLOCKED"],
+    ["cons", "prod", "resched", true],
+    ["prod", "cons", "send(2, 1): queue it, consumer READY"],
+    ["prod", null, "no preempt (10 = 10); print \"sent 1\""],
+    ["prod", null, "sleep_ms(200): SLEEPING"],
+    ["prod", "cons", "resched", true],
+    ["cons", null, "receive loop: try_receive → 1"],
+    ["cons", null, "print \"got 1 from pid 3\""],
+    ["cons", null, "receive: empty → BLOCKED"],
+    ["cons", "nul", "resched: only null is READY", true],
+    ["nul", null, "process_reap; hlt"],
+    ["timer", "prod", "20 ticks later: SLEEPING → READY"],
+    ["nul", "prod", "still in sched_tick: 10 > 0, switch", true],
+    ["prod", "cons", "send(2, 4) ... next round"],
+  ];
+  rows.forEach(([from, to, label, dash], k) => {
+    const y = 70 + k * 28;
+    const x1 = lanes[from][0];
+    if (!to) {
+      svg.append(el("rect", { class: "box", x: x1 - 6, y: y - 13, width: 12, height: 20, rx: 2 }));
+      const left = x1 > 600;
+      svg.append(el("text", { class: "small", x: left ? x1 - 14 : x1 + 14, y: y + 2, "text-anchor": left ? "end" : "start" }, label));
+    } else {
+      const x2 = lanes[to][0];
+      const dir = x2 > x1 ? 1 : -1;
+      svg.append(el("line", { class: dash ? "wire dash" : "wire", x1, y1: y, x2: x2 - dir * 4, y2: y, "marker-end": "url(#ipc-ah)" }));
+      svg.append(el("text", { class: "mono", x: (x1 + x2) / 2, y: y - 5, "text-anchor": "middle" }, label));
+    }
+  });
+})();
+</script>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
