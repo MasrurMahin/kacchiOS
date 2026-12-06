@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>All items — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body data-wide>
+<article>
+<h1>All items</h1>
+<p class="tagline">Every declaration the generator found in the C, assembly, Makefile, linker script and Python sources.</p>
+<p>Filter by kind or name. Hover a name to preview its code; the line column opens it in the <a href="source.html">source browser</a>. Enum variants such as <a data-ref="src/process.h#pstate_t.PR_READY"></a> are hidden by default.</p>
+<p>The index comes from a line-based scanner in <a data-ref="diy/build.ts#symbolsOfC"></a>, not from a compiler. <a data-ref="diy/build.ts#mask"></a> first blanks out comments, strings and character literals, so braces can be counted on plain code. Kinds: <code>function</code> (a definition), <code>proto</code> (a prototype, usually in a header), <code>macro</code> (<code>#define</code> or an assembler <code>.macro</code>), <code>type</code> (<code>typedef</code>), <code>variant</code> (an enum constant), <code>var</code> (a global variable, Makefile variable or linker symbol), <code>label</code> (an assembly label or linker section) and <code>target</code> (a Makefile target). "Exported" means visible to other files: declared in a header, not <code>static</code>, or <code>.global</code> in assembly.</p>
+<div id="items"></div>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
