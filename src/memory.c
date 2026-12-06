@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "process.h"
 #include "interrupt.h"
 #include "serial.h"
 #define BLOCK_MAGIC 0xC0FFEE42u
@@ -66,7 +67,7 @@ void* kmalloc(size_t size) {
         best->size = size;
     }
     best->free = 0;
-    best->owner = -1;   /* real ownership is set once processes exist */
+    best->owner = current ? current->pid : 0;
     irq_restore(flags);
     return (uint8_t*)best + HDR;
 }
@@ -99,6 +100,23 @@ void kfree(void* ptr) {
         release(b);
     }
     irq_restore(flags);
+}
+
+int kfree_all(int pid) {
+    int count = 0;
+    uint32_t flags = irq_save();
+    block_t* b = heap_head;
+    while (b) {
+        if (!b->free && b->owner == pid) {
+            block_t* prev = b->prev;
+            release(b);
+            count++;
+            b = (prev && prev->free) ? prev : b;
+        }
+        b = b->next;
+    }
+    irq_restore(flags);
+    return count;
 }
 
 void* stack_alloc(size_t size) {
