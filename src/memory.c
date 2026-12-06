@@ -195,3 +195,34 @@ void mem_print(void) {
     if (b) kprintf("  ... (more blocks not shown)\n");
 }
 
+int mem_selftest(void) {
+    int fail = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { kprintf("[mem] selftest FAIL: %s\n", msg); fail++; } } while (0)
+    mem_stats_t s0, s;
+    mem_get_stats(&s0);
+    uint8_t* a = kmalloc(100);
+    uint8_t* b = kmalloc(200);
+    uint8_t* c = kmalloc(300);
+    CHECK(a && b && c, "allocation returned NULL");
+    CHECK(((uint32_t)a % HEAP_ALIGN) == 0, "result not 8-byte aligned");
+    CHECK(b > a && c > b, "blocks not laid out in address order");
+    kfree(b);
+    uint8_t* d = kmalloc(150);
+    CHECK(d == b, "best fit did not reuse the freed hole");
+    kfree(a); kfree(d); kfree(c);
+    mem_get_stats(&s);
+    CHECK(s.free_blocks == 1 && s.used_blocks == 0, "free blocks did not coalesce");
+    CHECK(s.largest_free == s0.largest_free, "heap size changed after free");
+    CHECK(kmalloc(0) == NULL, "kmalloc(0) should fail");
+    CHECK(kmalloc(HEAP_SIZE) == NULL, "oversized kmalloc should fail");
+    void* s1 = stack_alloc(4096);
+    void* s2 = stack_alloc(8192);
+    CHECK(s1 && s2 && s1 != s2, "stack_alloc failed");
+    CHECK(stack_free(s1) == OK && stack_free(s2) == OK, "stack_free failed");
+    CHECK(stack_free(s1) == SYSERR, "double stack_free not detected");
+    mem_get_stats(&s);
+    CHECK(s.stack_slots_used == s0.stack_slots_used, "stack slots leaked");
+#undef CHECK
+    kprintf("[mem] selftest %s (%d failures)\n", fail ? "FAILED" : "passed", fail);
+    return fail;
+}
