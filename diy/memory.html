@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heap allocator — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+<style>
+.hp-bar { display: flex; height: 46px; margin-top: 12px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); }
+.hp-bar > div { min-width: 1px; border-right: 1px solid var(--line); font: 11px/46px var(--mono); text-align: center; overflow: hidden; white-space: nowrap; color: var(--text); }
+.hp-bar .h { background: var(--bg-sunk); }
+.hp-bar .f { background: var(--bg); }
+.hp-bar .u { background: var(--accent-soft); cursor: pointer; }
+.hp-bar .u:hover { outline: 2px solid var(--accent); outline-offset: -2px; }
+</style>
+</head>
+<body>
+<article>
+<h1>src/memory.c: heap allocator</h1>
+<p class="tagline">A 1 MB kernel heap: one region cut into blocks with 24-byte headers, handed out by best fit with splitting, and merged back with both neighbors on free.</p>
+
+<aside class="infobox" data-file="src/memory.c" data-title="memory.c (heap)" data-context="Used by process.c (stacks, cleanup at exit), shell.c (mem, memtest, run mem), kernel.c (init, self-test)">
+  <span data-row="Policy">best fit, split, coalesce both sides</span>
+  <span data-row="Header">24 bytes (<code>block_t</code>)</span>
+  <span data-row="Alignment">8 bytes (<code>HEAP_ALIGN</code>)</span>
+  <span data-row="Size">1 MB (<code>HEAP_SIZE</code>)</span>
+  <span data-row="Tests"><a data-ref="src/memory.c#mem_selftest"></a> at boot and in <code>memtest</code>; <a href="testing.html">tests/qemu_test.py</a> checks <code>run mem</code></span>
+  <span data-row="Live">Interactive JavaScript model (not the compiled C)</span>
+</aside>
+
+<p class="hatnote">The other half of <code>memory.c</code>, the pool of process stacks, is on <a href="stacks.html">stack allocator</a>.</p>
+
+<p class="lead">A kernel needs memory whose size is only known at run time: a buffer, a table, a message. <a data-ref="src/memory.c#kmalloc"></a> hands out such pieces from one fixed 1 MB region, and <a data-ref="src/memory.c#kfree"></a> takes them back. Every piece carries a small header in front of it, and all headers form a list in address order. <code>kmalloc</code> picks the <b>smallest</b> free block that fits (best fit) and cuts off what it does not need. <code>kfree</code> marks the block free and glues it to a free neighbor on either side, so free space does not stay chopped into small pieces. Each block also remembers which process allocated it, so <a data-ref="src/memory.c#kfree_all"></a> can return everything a process forgot to free when it ends.</p>
+
+<h2>Basics: why a heap, and what can go wrong</h2>
+<p>Code with a fixed amount of data can use global variables (placed by the linker) or local variables (on the stack, gone when the function returns). Neither works for data whose size or lifetime is decided at run time, for example a buffer that must outlive the function that made it. A <b>heap</b> is a region of memory with an allocator in front of it: you ask for <i>n</i> bytes, get a pointer, and later give the pointer back. In kacchiOS there is no operating system underneath to ask for memory, so the kernel takes a region of RAM right after its own image and manages it itself.</p>
+
+<p>Two kinds of waste decide how good an allocator is.</p>
+<dl class="defs">
+  <dt>Internal fragmentation</dt>
+  <dd>Bytes inside an allocated block that the caller did not ask for. Here: the request is rounded up to a multiple of 8, a leftover smaller than 32 bytes is not split off but left inside the block, and every block pays for a 24-byte header.</dd>
+  <dt>External fragmentation</dt>
+  <dd>Enough free bytes in total, but no single free block large enough, because used blocks sit between the free ones. A 600-byte request fails if the heap has three free 300-byte holes. <a data-ref="src/memory.h#mem_stats_t"></a> reports <code>largest_free</code> next to <code>heap_free</code> to show exactly this gap.</dd>
+</dl>
+
+<p>When several free blocks are big enough, the <b>placement policy</b> chooses one:</p>
+<table>
+<thead><tr><th>Policy</th><th>Takes</th><th>Search cost</th><th>Effect on free space</th></tr></thead>
+<tbody>
+<tr><td>First fit</td><td>the first free block that is big enough</td><td>stops early; on average short</td><td>small leftovers pile up near the start of the list</td></tr>
+<tr><td><b>Best fit</b> (kacchiOS)</td><td>the smallest free block that is big enough</td><td>whole list, unless an exact fit is found</td><td>leaves the smallest leftover and keeps large blocks intact for large requests; the leftovers it does create are tiny</td></tr>
+<tr><td>Worst fit</td><td>the largest free block</td><td>whole list</td><td>leftovers are large and reusable, but large blocks disappear quickly</td></tr>
+</tbody>
+</table>
+<p>None of them wins on every workload. Best fit is the classic choice when the goal is to waste as little as possible of a small fixed heap, and it is what the assignment asks for. Its cost, a full scan, is visible in <a data-ref="src/memory.c#kmalloc"></a> and discussed under <a href="#complexity-and-trade-offs">complexity</a>.</p>
+
+<p>Freeing creates the other problem: two free blocks that touch each other should be one block, or a request that fits in their sum fails for no reason. Merging free neighbors is called <b>coalescing</b>, and kacchiOS does it immediately on every free.</p>
+
+<h2>Memory layout</h2>
+<p><a data-ref="src/memory.c#memory_init"></a> places the heap at <code>__kernel_end</code>, the symbol <code>src/link.ld</code> defines after the kernel's <code>.bss</code>, rounded up to 4 KB. The stack pool follows directly after the heap. Nothing checks that this RAM exists; QEMU is started with 64 MB (<code>-m 64M</code> in the Makefile), far more than needed: kernel, heap and stacks all end below 2.5 MB.</p>
+<pre data-src="src/memory.h#L18-L24" data-caption="The sizes, from memory.h"></pre>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 150" role="img" aria-label="Physical memory: kernel image from 1 MB, then 1 MB heap, then 256 KB stack pool">
+  <rect class="box" x="20" y="40" width="200" height="56" rx="6"/><text class="title" x="34" y="64">kernel image</text><text class="small" x="34" y="84">.text .data .bss (link.ld)</text>
+  <a href="memory.html"><rect class="box" x="220" y="40" width="440" height="56" rx="6" style="fill:var(--accent-soft)"/><text class="title" x="234" y="64">HEAP: 1 MB</text><text class="small" x="234" y="84">kmalloc / kfree, block list in address order</text></a>
+  <a href="stacks.html"><rect class="box" x="660" y="40" width="180" height="56" rx="6"/><text class="title" x="674" y="64">STACKS: 256 KB</text><text class="small" x="674" y="84">64 slots x 4 KB</text></a>
+  <text class="mono" x="20" y="30">0x00100000</text>
+  <text class="mono" x="220" y="30">heap_start = __kernel_end</text>
+  <text class="mono" x="560" y="122">stack_region = heap_start + HEAP_SIZE</text>
+  <text class="mono" x="20" y="122">1 MB (link.ld: . = 1M)</text>
+  <text class="small" x="20" y="142">In the build captured on this page: heap 0x0010a000 to 0x0020a000, stacks 0x0020a000 to 0x0024a000.</text>
+</svg>
+</div>
+<figcaption>Addresses grow to the right. The heap starts at a 4 KB boundary because <code>link.ld</code> aligns <code>__kernel_end</code> and <a data-ref="src/memory.c#memory_init"></a> rounds again with <a data-ref="src/memory.c#align_up"></a>. The exact addresses move whenever the kernel image grows.</figcaption>
+</figure>
+<p>The boot log prints both ranges. This is real output from <code>make -C src run</code>:</p>
+<pre data-lang="sh">
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+[mem] selftest passed (0 failures)
+</pre>
+
+<h2>The block header: block_t</h2>
+<p>Every block, used or free, starts with a <a data-ref="src/memory.c#block_t"></a>. The pointer <code>kmalloc</code> returns is the address just after it.</p>
+<pre data-src="src/memory.c#block_t"></pre>
+<table>
+<thead><tr><th>Offset</th><th>Field</th><th>Why it is there</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>magic</code></td><td>Always <a data-ref="src/memory.c#BLOCK_MAGIC"></a> (<code>0xC0FFEE42</code>) in a live header. <code>kfree</code> refuses a pointer whose header does not carry it, which catches pointers that never came from <code>kmalloc</code> and headers that were overwritten.</td></tr>
+<tr><td>4</td><td><code>size</code></td><td>Payload bytes, not counting the header. The next header is at <code>(uint8_t*)b + HDR + b->size</code>.</td></tr>
+<tr><td>8</td><td><code>next</code></td><td>The next block in memory, <code>NULL</code> for the last one.</td></tr>
+<tr><td>12</td><td><code>prev</code></td><td>The previous block in memory, <code>NULL</code> for the first. This is what makes merging with the left neighbor O(1).</td></tr>
+<tr><td>16</td><td><code>owner</code></td><td>The pid that called <code>kmalloc</code>, or -1 while free. Used by <a data-ref="src/memory.c#kfree_all"></a> and shown by <code>mem</code>.</td></tr>
+<tr><td>20</td><td><code>free</code></td><td>1 if free, 0 if in use.</td></tr>
+</tbody>
+</table>
+<p>On 32-bit x86 every field is 4 bytes, so the header is 24 bytes. <a data-ref="src/memory.c#HDR"></a> is <code>sizeof(block_t)</code>. 24 is a multiple of 8, the heap starts 4096-aligned, and every payload size is a multiple of 8, so every header and every payload starts at a multiple of 8. That is the alignment promise of <a data-ref="src/memory.h#HEAP_ALIGN"></a>: any C type, including 64-bit ones, can be stored at the returned address.</p>
+<div class="callout why"><b>Why a list in address order, not a free list</b><p>Many allocators keep only the free blocks in a list. kacchiOS links <em>all</em> blocks, in the order they sit in memory. That makes the physical neighbors of a block available as <code>b->prev</code> and <code>b->next</code>, which is exactly what coalescing needs, and it lets <code>mem</code> print the whole heap and <code>kfree_all</code> find every block of a process in one walk. The price is that <code>kmalloc</code> also walks past used blocks.</p></div>
+<p>The list never contains two free blocks side by side: <code>kfree</code> merges them immediately, and a split leaves its free remainder next to a block that was already non-free (see <a href="#kmalloc">kmalloc</a>). Everything below relies on that invariant.</p>
+
+<h2>memory_init</h2>
+<pre data-src="src/memory.c#memory_init"></pre>
+<p>The whole heap becomes one free block: header at <code>heap_start</code>, payload <code>HEAP_SIZE - HDR</code> = 1,048,552 bytes, no neighbors, owner -1. The same function clears the stack slot table (see <a href="stacks.html">stacks</a>). <a data-ref="src/kernel.c#kmain"></a> calls it before <a data-ref="src/process.c#process_init"></a>, so the self-test that runs next sees <code>current == NULL</code>.</p>
+<p>The heap right after boot, from the <code>mem</code> command:</p>
+<pre data-lang="sh">
+kacchiOS> mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free
+</pre>
+<p>The printed address is the payload, 24 bytes (<code>0x18</code>) past <code>heap_start</code>.</p>
+
+<h2 id="kmalloc">kmalloc</h2>
+<pre data-src="src/memory.c#kmalloc"></pre>
+<ol>
+  <li><b>Reject.</b> <code>size == 0</code> and <code>size &gt; HEAP_SIZE</code> return <code>NULL</code> at once. The second test also keeps the rounding in the next step from overflowing.</li>
+  <li><b>Round.</b> <a data-ref="src/memory.c#align_up"></a> rounds <code>size</code> up to a multiple of 8: 100 becomes 104, 150 becomes 152, 8 stays 8. It uses <code>(v + a - 1) &amp; ~(a - 1)</code>, which works because 8 is a power of two.</li>
+  <li><b>Lock.</b> <a data-ref="src/interrupt.h#irq_save"></a> disables interrupts. With one CPU, no timer tick can switch to another process in the middle of the list update. The early <code>return</code>s above happen before this, so they need no <code>irq_restore</code>.</li>
+  <li><b>Best fit.</b> The loop visits every block. A block is a candidate if it is free and <code>b->size &gt;= size</code>; it replaces <code>best</code> if it is smaller than the current best. A block of exactly <code>size</code> bytes cannot be beaten, so the loop <code>break</code>s there. With ties, the strict <code>&lt;</code> keeps the first (lowest-address) one.</li>
+  <li><b>Fail.</b> No candidate: restore interrupts, return <code>NULL</code>. There is no compaction: blocks cannot be moved, because their owners hold raw pointers into them.</li>
+  <li><b>Split.</b> If the chosen block is at least <code>size + MIN_SPLIT</code> bytes, the tail becomes a new free block. Its header goes at <code>(uint8_t*)best + HDR + size</code>, its size is what is left minus one header, and it is linked between <code>best</code> and <code>best->next</code> (four pointer updates).</li>
+  <li><b>Claim.</b> <code>free = 0</code>, <code>owner</code> = the current pid (0 when <code>current</code> is still <code>NULL</code> during boot), restore interrupts, return the address after the header.</li>
+</ol>
+<p><a data-ref="src/memory.c#MIN_SPLIT"></a> is <code>HDR + HEAP_ALIGN</code> = 32. A remainder must hold a header plus the smallest possible payload (8 bytes); anything smaller would be a block that can never satisfy a request. So when the leftover is under 32 bytes, the caller simply gets the whole block, a few bytes more than asked. That is the internal fragmentation the table above mentions, and <code>mem</code> shows the block's real size, not the requested one.</p>
+<pre data-src="src/memory.c#L35-L36" data-caption="HDR and MIN_SPLIT"></pre>
+<div class="callout"><b>The split keeps the invariant</b><p><code>best</code> was free, so (no two free neighbors) <code>best->next</code> is not free. The new remainder sits between a now-used block and a non-free block: still no two free blocks touch.</p></div>
+
+<h3>Split and coalesce, with real numbers</h3>
+<p>The self-test and <code>run mem</code> both do this: allocate 100, 200 and 300 bytes (rounded to 104, 200, 304), free the 200-byte block, then ask for 150.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 470" role="img" aria-label="Split of a 200-byte hole into 152 used plus 24 free, then coalescing on kfree">
+  <defs><marker id="mem-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text class="title" x="20" y="22">Split: kmalloc(150) → size 152, best fit = the 200-byte hole</text>
+  <text class="small" x="20" y="48">before</text>
+  <rect class="box" x="80" y="34" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="88" y="56">hdr</text>
+  <rect class="box" x="128" y="34" width="400" height="36"/><text class="small" x="140" y="56">free, size 200</text>
+  <rect class="box" x="528" y="34" width="90" height="36" style="fill:var(--accent-soft)"/><text class="small" x="536" y="56">c (used)</text>
+  <path class="wire" d="M300,74 L300,94" marker-end="url(#mem-ah)"/>
+  <text class="small" x="20" y="116">after</text>
+  <rect class="box" x="80" y="100" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="88" y="122">hdr</text>
+  <rect class="box" x="128" y="100" width="304" height="36" style="fill:var(--accent-soft)"/><text class="small" x="140" y="122">d: used, size 152, owner pid</text>
+  <rect class="box" x="432" y="100" width="48" height="36" style="fill:var(--bg-sunk);stroke:var(--accent);stroke-width:2.5"/><text class="mono" x="438" y="122">rest</text>
+  <rect class="box" x="480" y="100" width="48" height="36"/><text class="small" x="486" y="122">24</text>
+  <rect class="box" x="528" y="100" width="90" height="36" style="fill:var(--accent-soft)"/><text class="small" x="536" y="122">c (used)</text>
+  <text class="small" x="80" y="156">200 ≥ 152 + MIN_SPLIT (32), so split: rest = 200 − 152 − 24 = 24 bytes, header at best + HDR + 152</text>
+
+  <text class="title" x="20" y="200">Coalesce: kfree(d) while a (to its left) is already free</text>
+  <text class="small" x="20" y="232">before</text>
+  <rect class="box" x="80" y="214" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="88" y="236">hdr</text>
+  <rect class="box" x="128" y="214" width="208" height="36"/><text class="small" x="136" y="236">a: free, 104</text>
+  <rect class="box" x="336" y="214" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="344" y="236">hdr</text>
+  <rect class="box" x="384" y="214" width="304" height="36" style="fill:var(--accent-soft)"/><text class="small" x="392" y="236">d: used, 152</text>
+  <rect class="box" x="688" y="214" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="692" y="236">hdr</text>
+  <rect class="box" x="736" y="214" width="48" height="36"/><text class="small" x="742" y="236">24</text>
+  <path class="wire" d="M500,254 L500,274" marker-end="url(#mem-ah)"/>
+  <text class="small" x="20" y="300">step 1</text>
+  <rect class="box" x="80" y="282" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="88" y="304">hdr</text>
+  <rect class="box" x="128" y="282" width="208" height="36"/><text class="small" x="136" y="304">a: free, 104</text>
+  <rect class="box" x="336" y="282" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="344" y="304">hdr</text>
+  <rect class="box" x="384" y="282" width="400" height="36"/><text class="small" x="392" y="304">d: free, 152 + 24 + 24 = 200</text>
+  <text class="small" x="80" y="338">d->next is free → merge_with_next(d); the old "rest" header gets magic = 0 and becomes payload</text>
+  <path class="wire" d="M500,344 L500,364" marker-end="url(#mem-ah)"/>
+  <text class="small" x="20" y="390">step 2</text>
+  <rect class="box" x="80" y="372" width="48" height="36" style="fill:var(--bg-sunk)"/><text class="mono" x="88" y="394">hdr</text>
+  <rect class="box" x="128" y="372" width="656" height="36"/><text class="small" x="136" y="394">a: free, 104 + 24 + 200 = 328</text>
+  <text class="small" x="80" y="428">d->prev is free → merge_with_next(d->prev); d's header gets magic = 0. The next block (c) is used, so it stops.</text>
+  <text class="small" x="80" y="450">Scale: 2 px per byte. Gray = 24-byte header, yellow = used, white = free.</text>
+</svg>
+</div>
+<figcaption>The exact sizes the self-test and <code>run mem</code> produce. The last state matches the real <code>mem</code> output below: a 328-byte free block, then <code>c</code>.</figcaption>
+</figure>
+
+<h2>kfree</h2>
+<pre data-src="src/memory.c#kfree"></pre>
+<p><code>kfree(NULL)</code> does nothing, like the C library's <code>free</code>. Otherwise it steps back 24 bytes to where the header must be and checks it with <a data-ref="src/memory.c#valid_block"></a>:</p>
+<pre data-src="src/memory.c#valid_block"></pre>
+<ul>
+  <li><b>Range.</b> The header address must lie inside the heap. A pointer to a global, a stack variable or a random number fails here, and the magic is never read.</li>
+  <li><b>Magic.</b> The 4 bytes there must equal <code>BLOCK_MAGIC</code>. A pointer into the middle of a block, or a block whose header was overwritten by a buffer overflow in the block before it, fails here.</li>
+</ul>
+<p>Then the <code>free</code> flag catches a <b>double free</b>. Both problems are reported and ignored, never fatal. The messages look like this (format from the source, example pointers):</p>
+<pre data-lang="sh">
+[mem] kfree: invalid pointer 0x0010a0a0 ignored
+[mem] kfree: double free of 0x0010a098 ignored
+</pre>
+<div class="callout warn"><b>What the checks cannot see</b><p>They are a safety net, not a proof. (1) If the freed block was merged into its left neighbor, its header now has <code>magic = 0</code>, so a second <code>kfree</code> of it says "invalid pointer", not "double free". (2) If the block was handed out again in between, the second <code>kfree</code> silently frees the new owner's block. (3) <code>kfree</code> does not compare <code>owner</code> with the caller: any process may free any block. (4) A payload that happens to contain <code>0xC0FFEE42</code> at the right spot looks like a header. Try (1) and (2) in the model below.</p></div>
+
+<h2>release and merge_with_next: coalescing both sides</h2>
+<pre data-src="src/memory.c#release"></pre>
+<pre data-src="src/memory.c#merge_with_next"></pre>
+<p><a data-ref="src/memory.c#merge_with_next"></a> absorbs <code>b->next</code> into <code>b</code>: <code>b</code> grows by the neighbor's header plus payload, <code>b</code> takes over the neighbor's <code>next</code>, the block after that gets <code>b</code> as its <code>prev</code>, and the absorbed header's <code>magic</code> is cleared. Clearing the magic is what makes a stale pointer to the swallowed block fail <code>valid_block</code> later.</p>
+<p><a data-ref="src/memory.c#release"></a> marks the block free, then:</p>
+<ol>
+  <li>If the right neighbor is free, merge it into <code>b</code>.</li>
+  <li>If the left neighbor is free, merge <code>b</code> into it. The surviving header is always the lower-address one, because a block's header must be at its start.</li>
+</ol>
+<p>The order matters only for the bookkeeping: after step 1, <code>b</code> already covers its right neighbor, so step 2 swallows both at once. Because of the invariant (no two free neighbors before the call), at most these two merges are ever needed; there is no loop.</p>
+<div class="callout why"><b>Why <code>prev</code> makes free O(1)</b><p>The right neighbor is easy to find in any layout: it starts at <code>b + HDR + size</code>. The left neighbor is not, because nothing at <code>b</code> says how big the block before it is. Without <code>prev</code>, <code>kfree</code> would have to walk the list from <code>heap_head</code> to find it, O(n). The <code>prev</code> pointer (classic allocators use a "boundary tag" footer for the same purpose) costs 4 bytes per block and makes both merges constant time.</p></div>
+
+<h2>kfree_all: reclaiming a finished process</h2>
+<pre data-src="src/memory.c#kfree_all"></pre>
+<p>When a process ends, <a data-ref="src/process.c#process_reap"></a> calls <code>kfree_all(pid)</code> before freeing the stack. It walks the list once and releases every used block whose <code>owner</code> is <code>pid</code>, returning how many it freed. This is how <code>run mem</code> can exit "WITHOUT freeing c" and still leave the heap clean (output <a href="#real-output-run-mem-and-mem">below</a>).</p>
+<p>The subtle part is the line after <code>release(b)</code>. Walking a list while deleting from it is the classic way to read freed memory, so look at what <code>release</code> can do to <code>b</code>:</p>
+<table>
+<thead><tr><th>Left neighbor <code>prev</code> before the call</th><th>What <code>release(b)</code> does</th><th>Is <code>b</code> still a block?</th><th>Where the walk continues</th></tr></thead>
+<tbody>
+<tr><td><code>NULL</code> or in use</td><td>maybe merges the right neighbor into <code>b</code></td><td>yes; <code>b->next</code> already skips the absorbed block</td><td><code>b->next</code></td></tr>
+<tr><td>free</td><td>merges <code>b</code> (and maybe its right neighbor) into <code>prev</code></td><td><b>no</b>: its header is now payload of <code>prev</code>, magic 0</td><td><code>prev->next</code></td></tr>
+</tbody>
+</table>
+<p>That is what <code>b = (prev &amp;&amp; prev->free) ? prev : b;</code> does: <code>prev</code> is saved <em>before</em> the call because afterwards <code>b</code> may no longer be a block, and if <code>prev</code> is free now, it must have absorbed <code>b</code> (release always merges into a free left neighbor). The loop then continues at <code>prev->next</code>, the first block after the merged region. Nothing is skipped: the blocks between were <code>b</code> itself and at most one free block, which no process owns. <code>prev</code> itself does not need another look: it is free.</p>
+<div class="callout"><b>Would <code>b->next</code> have worked anyway?</b><p>In this exact code, by luck, yes: <code>merge_with_next(prev)</code> copies <code>b->next</code> into <code>prev->next</code> and only clears <code>b</code>'s magic, so the dead header still holds the same value. But that header is now free payload. Code that poisoned freed memory, or a later change to <code>merge_with_next</code>, would break a walk that trusts it. Restarting from <code>prev</code> only ever reads live headers, which is the rule worth stating in a viva.</p></div>
+
+<h2>mem_get_stats and mem_print</h2>
+<pre data-src="src/memory.c#mem_get_stats"></pre>
+<p><a data-ref="src/memory.c#mem_get_stats"></a> fills a <a data-ref="src/memory.h#mem_stats_t"></a> in one walk with interrupts off, so the numbers are a consistent snapshot. Used and free bytes count payload only, so <code>heap_used + heap_free + 24 × (used_blocks + free_blocks) = HEAP_SIZE</code>. <code>largest_free</code> is the biggest single <code>kmalloc</code> that can succeed right now. A stack slot counts as used if its <code>slot_run</code> entry is non-zero, so both the start and the continuation slots of a stack count.</p>
+<p><a data-ref="src/memory.c#mem_print"></a>, behind the <code>mem</code> shell command and the end of <code>run mem</code>, prints the stats and the first 16 blocks (payload address, size, and <code>free</code> or the owner pid). It walks the list a second time under its own <code>irq_save</code>, so in theory the list could change between the summary and the block list; with one CPU that only happens if a timer tick lands between the two.</p>
+<p>The loop keeps its cursor <code>b</code> outside the <code>for</code>, so after printing 16 blocks it can tell whether any are left: <code>...&nbsp;(more blocks not shown)</code> appears only when <code>b</code> is not <code>NULL</code>, never for a heap of exactly 16 blocks.</p>
+
+<h3 id="real-output-run-mem-and-mem">Real output: run mem and mem</h3>
+<p>Captured from QEMU. <a data-ref="src/shell.c#demo_mem"></a> runs as pid 2, frees <code>b</code>, reuses its hole for <code>d</code>, frees <code>a</code> and <code>d</code>, and exits holding <code>c</code>:</p>
+<pre data-src="src/shell.c#demo_mem"></pre>
+<pre data-lang="sh">
+kacchiOS> run mem
+created 'memdemo' pid 2 priority 10
+[mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+[mem 2] freed b
+[mem 2] d=0x0010a098 (150) -> best fit reused b's hole
+[mem 2] freed a and d (neighbours merge into one free block)
+[mem 2] exiting WITHOUT freeing c; the kernel reclaims it
+Heap  : 304 bytes used in 1 blocks, 1048200 bytes free in 2 blocks (largest 1047872)
+Stacks: 4 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018       328 bytes  free
+  0x0010a178       304 bytes  pid 2
+  0x0010a2c0   1047872 bytes  free
+kacchiOS> mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free
+</pre>
+<p>Check the arithmetic: <code>b</code> is <code>a</code> + 104 + 24 = <code>0x0010a098</code>; <code>c</code> is <code>b</code> + 200 + 24 = <code>0x0010a178</code>; the tail payload is <code>c</code> + 304 + 24 = <code>0x0010a2c0</code>. The first free block is 104 + 24 + 200 = 328, as in the diagram. Stacks show 4 slots while memdemo is alive (shell 2 + memdemo 2) and 2 after it is reaped. The second <code>mem</code> shows that <code>c</code> was reclaimed by <code>kfree_all(2)</code> and the three free pieces coalesced into the original single block.</p>
+
+<h2>mem_selftest</h2>
+<pre data-src="src/memory.c#mem_selftest"></pre>
+<p><a data-ref="src/memory.c#mem_selftest"></a> runs at boot right after <code>memory_init</code>, and again from the shell's <code>memtest</code> command, which first refuses if any block is in use ("memtest needs an empty heap"), because several checks assume the heap is a single free block. Each <code>CHECK</code> prints <code>[mem] selftest FAIL: …</code> and counts a failure; the summary line is what <code>tests/qemu_test.py</code> looks for.</p>
+<table>
+<thead><tr><th>Check</th><th>What it proves</th></tr></thead>
+<tbody>
+<tr><td><code>a &amp;&amp; b &amp;&amp; c</code></td><td>Three small allocations succeed.</td></tr>
+<tr><td><code>a % HEAP_ALIGN == 0</code></td><td>The result is 8-byte aligned.</td></tr>
+<tr><td><code>b &gt; a &amp;&amp; c &gt; b</code></td><td>Splitting carves from the front of the big block, so consecutive allocations rise in address.</td></tr>
+<tr><td><code>d == b</code></td><td>Best fit: after <code>kfree(b)</code> there are two free blocks, b's 200-byte hole and the huge tail. 152 bytes fit in both; best fit must pick the smaller. (First fit would also pick it here, since it comes first; the check proves reuse, not best fit over first fit.)</td></tr>
+<tr><td><code>free_blocks == 1 &amp;&amp; used_blocks == 0</code></td><td>After freeing a, d, c in that order every merge happened, including the 24-byte remainder left by d's split.</td></tr>
+<tr><td><code>largest_free == s0.largest_free</code></td><td>The single block is as big as before: no bytes were lost in headers.</td></tr>
+<tr><td><code>kmalloc(0) == NULL</code></td><td>Zero-byte requests are refused.</td></tr>
+<tr><td><code>kmalloc(HEAP_SIZE) == NULL</code></td><td>Passes the first size test (it is not <em>greater</em> than <code>HEAP_SIZE</code>) but no block can hold it, because the heap's one block is 24 bytes smaller: the scan returns <code>NULL</code>.</td></tr>
+<tr><td><code>stack_alloc</code> / <code>stack_free</code> checks</td><td>Two stacks, freed, a double free returns <code>SYSERR</code>, no slots leaked. See <a href="stacks.html">stacks</a>.</td></tr>
+</tbody>
+</table>
+<p>At boot <code>current</code> is still <code>NULL</code>, so these blocks are owned by pid 0; from <code>memtest</code> they are owned by the shell. Either way they are all freed before the test returns.</p>
+
+<h2>Concurrency</h2>
+<p>Every function that reads or changes the block list brackets the work with <a data-ref="src/interrupt.h#irq_save"></a> and <a data-ref="src/interrupt.h#irq_restore"></a>. kacchiOS runs on one CPU and a process switch can only happen in the timer interrupt (or by a process giving up the CPU), so with interrupts off the list cannot be seen half-updated. <code>irq_restore</code> only re-enables interrupts if they were on before, so <code>kfree_all</code> can be called from <code>process_reap</code>, which already holds interrupts off.</p>
+
+<h2>Complexity and trade-offs</h2>
+<table>
+<thead><tr><th>Operation</th><th>Cost (n = blocks in the list)</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>kmalloc</code></td><td>O(n)</td><td>best fit scans the whole list (used blocks too), stopping early only on an exact fit; the split is O(1)</td></tr>
+<tr><td><code>kfree</code></td><td>O(1)</td><td>header found by subtraction, both neighbors through <code>next</code>/<code>prev</code></td></tr>
+<tr><td><code>kfree_all</code></td><td>O(n)</td><td>one walk; each release is O(1)</td></tr>
+<tr><td><code>mem_get_stats</code></td><td>O(n + 64)</td><td>block walk plus the slot table</td></tr>
+</tbody>
+</table>
+<p>Compared with <b>first fit</b>, best fit always pays for the full scan, but it puts small requests in small holes and so keeps the large free block large for longer. Both suffer external fragmentation when long-lived blocks sit between freed ones; coalescing only removes fragmentation between <em>adjacent</em> free blocks. Fixed-size allocators avoid external fragmentation entirely, which is the approach the <a href="stacks.html">stack pool</a> takes. Space overhead is 24 bytes per block plus up to 7 bytes of rounding plus up to 31 bytes of unsplit remainder.</p>
+
+<h2>Try it: heap model</h2>
+<div class="demo" id="hp-demo">
+<header>Model: a JavaScript port of kmalloc, kfree and kfree_all, not the compiled C</header>
+<div class="body">
+<div class="row">
+  <label>HEAP_SIZE (bytes, multiple of 8)<input type="number" id="hp-size" value="1024" min="64" max="65536" step="8"></label>
+  <button id="hp-init">memory_init()</button>
+  <button id="hp-replay">replay demo_mem as pid 2</button>
+</div>
+<div class="row">
+  <label>current pid (owner of new blocks)<input type="number" id="hp-pid" value="2" min="0" max="15"></label>
+  <label>size<input type="number" id="hp-n" value="100"></label>
+  <button class="primary" id="hp-alloc">kmalloc(size)</button>
+</div>
+<div class="row">
+  <label>ptr (click a yellow block to fill)<input type="text" id="hp-ptr" placeholder="0x0010a018"></label>
+  <button id="hp-free">kfree(ptr)</button>
+  <label>pid<input type="number" id="hp-allpid" value="2" min="0" max="15"></label>
+  <button id="hp-freeall">kfree_all(pid)</button>
+</div>
+<div class="hp-bar" id="hp-bar"></div>
+<div class="out" id="hp-out"></div>
+<p class="note">The constants and every branch match <code>memory.c</code>: <code>HDR</code> 24, <code>HEAP_ALIGN</code> 8, <code>MIN_SPLIT</code> 32, best fit with early exit on an exact fit, split when the leftover is at least 32, merge with next then prev. Addresses start at <code>0x0010a000</code> as in the real build, so "replay demo_mem" prints the same pointers as QEMU. Things to try: allocate three blocks, free the middle one, then allocate something smaller: it lands in the hole (best fit) and splits it if 32 or more bytes are left. Free the neighbors of a free block and watch the three merge into one. Free the same pointer twice (double free), then free a block whose left neighbor is free and free it again ("invalid pointer", because its header was merged away). Allocate as pid 3 and pid 4 alternately, then <code>kfree_all(3)</code>: the free space is there, but in holes (compare <code>largest</code> with <code>free</code>).</p>
+</div>
+</div>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="stacks.html">stack allocator</a>: the other half of <code>memory.c</code>.</li>
+  <li><a href="process.html">process manager</a>: <code>process_reap</code>, which calls <code>kfree_all</code>.</li>
+  <li><a href="kernel-shell.html">kmain and shell</a>: <code>run mem</code>, <code>mem</code> and <code>memtest</code>.</li>
+  <li><a href="interrupts.html">interrupts</a>: <code>irq_save</code> and <code>irq_restore</code>.</li>
+  <li><a href="concepts.html">OS concepts from zero</a> and <a href="viva.html">viva questions</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const { esc } = DIY;
+
+  const HDR = 24, HEAP_ALIGN = 8, MIN_SPLIT = HDR + HEAP_ALIGN, BLOCK_MAGIC = 0xC0FFEE42;
+  const heap_start = 0x10a000;
+  let HEAP_SIZE, heap_head, mem, current_pid, out;
+  const header = (addr) => { const h = { addr, magic: 0, size: 0, next: null, prev: null, owner: 0, free: 0 }; mem.set(addr, h); return h; };
+  const align_up = (v, a) => (v + a - 1) & ~(a - 1);
+  const p = (a) => "0x" + (a >>> 0).toString(16).padStart(8, "0");
+  const kprintf = (s) => out.push(s);
+
+  function memory_init(size) {
+    HEAP_SIZE = size; mem = new Map();
+    heap_head = header(heap_start);
+    heap_head.magic = BLOCK_MAGIC;
+    heap_head.size = HEAP_SIZE - HDR;
+    heap_head.next = null;
+    heap_head.prev = null;
+    heap_head.owner = -1;
+    heap_head.free = 1;
+  }
+
+  function kmalloc(size, why) {
+    if (size === 0 || size > HEAP_SIZE) { why.push("size is 0 or > HEAP_SIZE"); return 0; }
+    size = align_up(size, HEAP_ALIGN);
+    why.push("rounded to " + size);
+    let best = null;
+    for (let b = heap_head; b; b = b.next) {
+      if (b.free && b.size >= size && (!best || b.size < best.size)) {
+        best = b;
+        if (b.size === size) { why.push("exact fit, stop"); break; }
+      }
+    }
+    if (!best) { why.push("no free block is big enough"); return 0; }
+    why.push("best fit: free block of " + best.size + " at " + p(best.addr + HDR));
+    if (best.size >= size + MIN_SPLIT) {
+      const rest = header(best.addr + HDR + size);
+      rest.magic = BLOCK_MAGIC;
+      rest.size = best.size - size - HDR;
+      rest.free = 1;
+      rest.owner = -1;
+      rest.prev = best;
+      rest.next = best.next;
+      if (best.next) best.next.prev = rest;
+      best.next = rest;
+      best.size = size;
+      why.push("split, rest " + rest.size);
+    } else why.push("no split (leftover " + (best.size - size) + " < MIN_SPLIT 32)");
+    best.free = 0;
+    best.owner = current_pid;
+    return best.addr + HDR;
+  }
+
+  function merge_with_next(b) {
+    const n = b.next;
+    b.size += HDR + n.size;
+    b.next = n.next;
+    if (n.next) n.next.prev = b;
+    n.magic = 0;
+  }
+
+  function release(b) {
+    b.free = 1;
+    b.owner = -1;
+    if (b.next && b.next.free) merge_with_next(b);
+    if (b.prev && b.prev.free) merge_with_next(b.prev);
+  }
+
+  function valid_block(a) {
+    const h = mem.get(a);
+    return a >= heap_start && a < heap_start + HEAP_SIZE && !!h && h.magic === BLOCK_MAGIC;
+  }
+
+  function kfree(ptr) {
+    if (!ptr) return;
+    const a = ptr - HDR;
+    if (!valid_block(a)) kprintf("[mem] kfree: invalid pointer " + p(ptr) + " ignored");
+    else if (mem.get(a).free) kprintf("[mem] kfree: double free of " + p(ptr) + " ignored");
+    else release(mem.get(a));
+  }
+
+  function kfree_all(pid) {
+    let count = 0;
+    let b = heap_head;
+    while (b) {
+      if (!b.free && b.owner === pid) {
+        const prev = b.prev;
+        release(b);
+        count++;
+        b = (prev && prev.free) ? prev : b;
+      }
+      b = b.next;
+    }
+    return count;
+  }
+
+  function mem_print() {
+    let used = 0, free = 0, largest = 0, ub = 0, fb = 0;
+    for (let b = heap_head; b; b = b.next) {
+      if (b.free) { free += b.size; fb++; if (b.size > largest) largest = b.size; }
+      else { used += b.size; ub++; }
+    }
+    const lines = [`Heap  : ${used} bytes used in ${ub} blocks, ${free} bytes free in ${fb} blocks (largest ${largest})`, "Heap blocks:"];
+    let shown = 0;
+    let b = heap_head;
+    for (; b && shown < 16; b = b.next, shown++)
+      lines.push(`  ${p(b.addr + HDR)}  ${String(b.size).padStart(8)} bytes  ${b.free ? "free" : "pid " + b.owner}`);
+    if (b) lines.push("  ... (more blocks not shown)");
+    return lines.join("\n");
+  }
+
+  const log = [];
+  const say = (line) => { log.push(line); if (log.length > 14) log.shift(); };
+  const flush = () => { for (const s of out) say("  " + s); out = []; };
+  const num = (id) => Number($(id).value);
+
+  function draw() {
+    let html = "";
+    for (let b = heap_head; b; b = b.next) {
+      const w = (n) => (100 * n / HEAP_SIZE) + "%";
+      html += `<div class="h" style="flex:0 0 ${w(HDR)}" title="header at ${p(b.addr)}"></div>`;
+      const label = b.free ? `free ${b.size}` : `pid ${b.owner}: ${b.size}`;
+      html += `<div class="${b.free ? "f" : "u"}" style="flex:0 0 ${w(b.size)}" data-ptr="${p(b.addr + HDR)}" title="${esc(p(b.addr + HDR) + " " + label)}">${esc(label)}</div>`;
+    }
+    $("hp-bar").innerHTML = html;
+    $("hp-out").textContent = mem_print() + "\n\n" + log.join("\n");
+  }
+
+  function init() {
+    let size = num("hp-size");
+    size = Math.min(65536, Math.max(64, Math.floor(size / 8) * 8 || 1024));
+    $("hp-size").value = size;
+    memory_init(size); out = []; log.length = 0;
+    say(`memory_init(): one free block of ${size} - 24 = ${size - HDR} bytes`);
+    draw();
+  }
+  function alloc(n) {
+    current_pid = num("hp-pid");
+    const why = [];
+    const r = kmalloc(n >>> 0, why);
+    say(`kmalloc(${n >>> 0}) = ${r ? p(r) : "NULL"}   [pid ${current_pid}; ${why.join("; ")}]`);
+    if (r) $("hp-ptr").value = p(r);
+    return r;
+  }
+  function free(ptr) { say(`kfree(${p(ptr)})`); kfree(ptr); flush(); }
+
+  $("hp-init").onclick = init;
+  $("hp-alloc").onclick = () => { alloc(num("hp-n")); draw(); };
+  $("hp-free").onclick = () => {
+    const v = $("hp-ptr").value.trim();
+    const ptr = /^0x/i.test(v) ? parseInt(v, 16) : Number(v);
+    if (Number.isNaN(ptr)) { say("ptr must be a number, e.g. 0x0010a018"); draw(); return; }
+    free(ptr); draw();
+  };
+  $("hp-freeall").onclick = () => { const pid = num("hp-allpid"); say(`kfree_all(${pid}) = ${kfree_all(pid)}`); draw(); };
+  $("hp-bar").onclick = (e) => { const d = e.target.closest("[data-ptr]"); if (d && d.classList.contains("u")) $("hp-ptr").value = d.dataset.ptr; };
+  $("hp-replay").onclick = () => {
+    init();
+    $("hp-pid").value = 2;
+    const a = alloc(100), b = alloc(200), c = alloc(300);
+    free(b);
+    const d = alloc(150);
+    say(`d ${d === b ? "==" : "!="} b: best fit ${d === b ? "reused" : "did not reuse"} b's hole`);
+    free(a); free(d);
+    say(`exit without freeing c (${p(c)}); try kfree_all(2) now`);
+    $("hp-ptr").value = p(c);
+    draw();
+  };
+  init();
+})();
+</script>
+</body>
+</html>

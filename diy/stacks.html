@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stack allocator — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+<style>
+.sl-row { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 12px; }
+.sl-row > div { width: 46px; padding: 4px 0; border: 1px solid var(--line); border-radius: 4px; text-align: center; font: 11px/1.35 var(--mono); background: var(--bg); }
+.sl-row > div.s { background: var(--accent-soft); border-color: var(--accent); }
+.sl-row > div.c { background: var(--accent-soft); }
+.sl-row > div small { display: block; color: var(--faint); }
+</style>
+</head>
+<body>
+<article>
+<h1>src/memory.c: stack allocator</h1>
+<p class="tagline">A 256 KB pool of 64 fixed 4 KB slots: a process stack is a run of consecutive slots, found by first fit and recorded in a one-byte-per-slot table.</p>
+
+<aside class="infobox" data-file="src/memory.c" data-title="memory.c (stacks)" data-context="Used by process.c: process_create allocates, process_reap frees">
+  <span data-row="Policy">first fit over fixed 4 KB slots</span>
+  <span data-row="Pool">64 slots × 4 KB = 256 KB (<code>STACK_SLOTS</code>, <code>STACK_SLOT_SIZE</code>)</span>
+  <span data-row="Default stack">8 KB = 2 slots (<code>DEFAULT_STACK_SIZE</code>)</span>
+  <span data-row="Overflow check">canary <code>0xDEADBEEF</code> at the lowest word</span>
+  <span data-row="Tests"><a data-ref="src/memory.c#mem_selftest"></a> (stack part)</span>
+  <span data-row="Live">Interactive JavaScript model (not the compiled C)</span>
+</aside>
+
+<p class="hatnote">The heap half of <code>memory.c</code> is on <a href="memory.html">heap allocator</a>. How the saved registers on a new stack are used is on <a href="ctxsw.html">context switch</a>.</p>
+
+<p class="lead">Every process needs its own stack: its local variables, return addresses and, in kacchiOS, its saved registers while it is not running all live there. Stacks are not taken from the heap. They come from a separate region right after it, cut into 4 KB <b>slots</b>. <a data-ref="src/memory.c#stack_alloc"></a> finds a run of free consecutive slots and returns its lowest address; <a data-ref="src/memory.c#stack_free"></a> gives the run back. Because every stack is a whole number of slots, a freed stack is always reusable by a stack of the same size.</p>
+
+<h2>The stack region</h2>
+<p><a data-ref="src/memory.c#memory_init"></a> sets <code>stack_region = heap_start + HEAP_SIZE</code> and clears <a data-ref="src/memory.c#slot_run"></a>. In the build captured on <a href="memory.html">heap allocator</a> the region is <code>0x0020a000</code> to <code>0x0024a000</code>. Slot <i>i</i> covers <code>stack_region + i × 4096</code> up to the next slot.</p>
+<pre data-src="src/memory.h#L18-L24" data-caption="Sizes and STACK_ROUND, from memory.h"></pre>
+<p><a data-ref="src/memory.h#STACK_ROUND"></a> rounds a byte count up to whole slots with the usual integer trick, <code>((sz + 4095) / 4096) × 4096</code>: 1 becomes 4096, 4096 stays 4096, 4097 becomes 8192. <code>process_create</code> stores the rounded value in <code>stack_size</code>, so the process really owns all of the slots it was given.</p>
+
+<h2>slot_run: one byte per slot</h2>
+<pre data-src="src/memory.c#slot_run"></pre>
+<p>The table could have been a plain bitmap (used or free). It stores a little more so that <code>stack_free</code> needs only the base address:</p>
+<table>
+<thead><tr><th><code>slot_run[i]</code></th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>0</code></td><td>slot <i>i</i> is free</td></tr>
+<tr><td><code>n</code> (1 to 64)</td><td>a stack of <code>n</code> slots <em>starts</em> at slot <i>i</i></td></tr>
+<tr><td><code>0xFF</code></td><td>slot <i>i</i> continues a stack that started at a lower slot</td></tr>
+</tbody>
+</table>
+<p>Example: the shell (8 KB) at slots 0 to 1 and a 12 KB stack at slots 2 to 4 give <code>2, FF, 3, FF, FF, 0, 0, …</code>. The length lives at the start of the run, so <code>stack_free(base)</code> reads one byte to learn how many slots to clear, and a pointer into the middle of a stack (marked <code>0xFF</code>) is recognizably not a start. <code>0xFF</code> can never be confused with a length, because <code>stack_alloc</code> refuses runs of 255 slots or more (and the pool only has 64 anyway).</p>
+
+<h2>stack_alloc</h2>
+<pre data-src="src/memory.c#stack_alloc"></pre>
+<ol>
+  <li><b>Size.</b> 0 is refused, and so is anything larger than the whole pool (<code>STACK_SLOTS * STACK_SLOT_SIZE</code>, 256 KB). That second test comes <em>before</em> <code>STACK_ROUND</code> on purpose: see the callout below. <code>need</code> is then the number of slots. The remaining checks (<code>need &gt; STACK_SLOTS</code>, <code>need &gt;= 0xFF</code>) can no longer fire after the size test, but keep the <code>0xFF</code> marker unambiguous if the pool is ever enlarged.</li>
+  <li><b>Lock.</b> <code>irq_save</code>, as everywhere in the memory manager.</li>
+  <li><b>First fit.</b> For each candidate <code>start</code>, count free slots from there, up to <code>need</code>. The loop condition <code>start + need &lt;= STACK_SLOTS</code> means the count never reads past the end of the table.</li>
+  <li><b>Found.</b> If <code>need</code> free slots were counted, write the run (<code>need</code>, then <code>0xFF</code> for the rest), restore interrupts, return <code>stack_region + start × 4096</code>, the <em>lowest</em> address of the stack.</li>
+  <li><b>Skip.</b> Otherwise the count stopped at a used slot, <code>start + len</code>. <code>start += len</code>, plus the loop's own <code>start++</code>, moves the next candidate just past that used slot. Every start in between would run into the same used slot, so trying them is pointless.</li>
+  <li><b>Fail.</b> No run found: return <code>NULL</code>. <code>process_create</code> then fails with <code>SYSERR</code> and the shell prints "could not create … (table or stack memory full)".</li>
+</ol>
+<div class="callout why"><b>Why the skip makes it linear</b><p>Without <code>start += len</code>, a failing search could count the same free slots again from every start, O(slots × need). With it, each slot is looked at about once per search: O(STACK_SLOTS). With 64 slots this hardly matters for speed, but it is the textbook way to scan for a run and a likely viva question.</p></div>
+<div class="callout why"><b>Why the size test comes before STACK_ROUND</b><p><code>STACK_ROUND</code> computes in 32-bit unsigned arithmetic. For a <code>size</code> above <code>0xFFFFF000</code>, <code>size + 4095</code> would wrap around to a small number and <code>need</code> would become 0; a zero-slot "run" is found at slot 0 at once, so <code>stack_alloc</code> would return slot 0 even while another stack uses it. Rejecting <code>size &gt; STACK_SLOTS * STACK_SLOT_SIZE</code> first keeps every value that reaches <code>STACK_ROUND</code> at or below 256 KB, where it cannot overflow. Try <code>4294967295</code> in the model below: it returns <code>NULL</code>.</p></div>
+<p>First fit is enough here. Best fit pays off when block sizes vary widely; stacks in kacchiOS are almost all 8 KB, and the unit is a slot, so the choice changes little.</p>
+
+<h2>stack_free</h2>
+<pre data-src="src/memory.c#stack_free"></pre>
+<p>Three checks, each returning <code>SYSERR</code>:</p>
+<ol>
+  <li><b>Range.</b> <code>base</code> must lie inside the stack region.</li>
+  <li><b>Alignment.</b> Its offset from <code>stack_region</code> must be a multiple of 4096, that is, a slot boundary. These two checks happen before <code>irq_save</code>: they read no shared data.</li>
+  <li><b>Start of a run.</b> <code>slot_run[start]</code> must be a length. <code>0</code> means the slot is free: this is how a <b>double free</b> is detected. <code>0xFF</code> means the address is inside someone's stack, not at its start.</li>
+</ol>
+<p>Then it clears <code>n</code> entries and returns <code>OK</code>. There is nothing to merge: free slots are just zeros, and any run of zeros is usable by the next <code>stack_alloc</code>.</p>
+<div class="callout warn"><b>Who checks the result</b><p><a data-ref="src/process.c#process_reap"></a> ignores the return value of <code>stack_free</code>. The self-test is the only caller that looks at it: <code>stack_free(s1) == SYSERR</code> after <code>s1</code> was already freed.</p></div>
+
+<h2>Why fixed slots</h2>
+<ul>
+  <li><b>No slivers.</b> Every request and every free is a whole number of slots, so the pool never holds an unusable piece smaller than one slot, and the bookkeeping is one byte per slot. When every stack has the same size (the 8 KB default), a freed stack is exactly the hole the next one needs. With mixed sizes, external fragmentation is still possible: two free single slots separated by a used one cannot hold an 8 KB stack. The header comment of <code>memory.c</code> says the same.</li>
+  <li><b>No headers in the stack.</b> All bookkeeping is in the separate <code>slot_run</code> table, so nothing at the bottom of a stack can be corrupted except the canary the process manager puts there on purpose.</li>
+  <li><b>Cheap free.</b> One table lookup plus clearing <code>n</code> bytes, where <code>n</code> is the stack size in slots (2 for a default stack): O(n), effectively constant. No search, no merging.</li>
+  <li><b>The cost:</b> internal fragmentation. A process that asks for 5000 bytes gets 8192. The pool is also fixed at 64 slots: with 8 KB stacks that is 32 stacks, more than the 15 process table entries available to new processes, so in practice the process table fills first.</li>
+</ul>
+
+<h2>A new process's stack</h2>
+<p><a data-ref="src/process.c#process_create"></a> calls <code>stack_alloc(stack_size)</code> (default 8192, from <a data-ref="src/process.h#DEFAULT_STACK_SIZE"></a>), then prepares both ends of the stack:</p>
+<pre data-src="src/process.c#L85-L99" data-caption="From process_create: canary at the bottom, ctxsw frame at the top"></pre>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 330" role="img" aria-label="Layout of a new 8 KB stack: canary at the lowest address, initial context-switch frame at the top">
+  <text class="small" x="40" y="22">high addresses (stack_base + 8192)</text>
+  <rect class="box" x="40" y="30" width="300" height="26"/><text class="mono" x="52" y="48">0  fake return address</text>
+  <rect class="box" x="40" y="56" width="300" height="26"/><text class="mono" x="52" y="74">proc_bootstrap  (ctxsw's ret)</text>
+  <rect class="box" x="40" y="82" width="300" height="26"/><text class="mono" x="52" y="100">0  ebp</text>
+  <rect class="box" x="40" y="108" width="300" height="26"/><text class="mono" x="52" y="126">0  ebx</text>
+  <rect class="box" x="40" y="134" width="300" height="26"/><text class="mono" x="52" y="152">0  esi</text>
+  <rect class="box" x="40" y="160" width="300" height="26"/><text class="mono" x="52" y="178">0  edi</text>
+  <rect class="box" x="40" y="186" width="300" height="26" style="fill:var(--accent-soft)"/><text class="mono" x="52" y="204">0x002  eflags (IF = 0)</text>
+  <rect class="box ext" x="40" y="212" width="300" height="70"/><text class="small" x="52" y="242">free stack space, grows down</text><text class="small" x="52" y="260">toward the canary</text>
+  <rect class="box" x="40" y="282" width="300" height="26" style="stroke:var(--bad);stroke-width:2"/><text class="mono" x="52" y="300">0xDEADBEEF  STACK_CANARY</text>
+  <text class="small" x="40" y="324">low address: stack_base (what stack_alloc returned)</text>
+  <path class="wire" d="M450,199 L346,199" marker-end="url(#st-ah)"/><text class="mono" x="456" y="203">p->sp</text>
+  <path class="wire" d="M450,295 L346,295" marker-end="url(#st-ah)"/><text class="mono" x="456" y="299">p->stack_base</text>
+  <a href="ctxsw.html"><text class="small" x="456" y="100">The 7 words ctxsw pops on the first switch:</text><text class="small" x="456" y="118">popfl, edi, esi, ebx, ebp, then ret</text><text class="small" x="456" y="136">jumps to proc_bootstrap.</text></a>
+  <defs><marker id="st-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+</svg>
+</div>
+<figcaption>A fresh stack, highest address on top. The frame is laid out exactly as <a data-ref="src/ctxsw.S#ctxsw"></a> leaves a stack it switched away from, so the first switch to the new process "returns" into <a data-ref="src/process.c#proc_bootstrap"></a>. Details on <a href="ctxsw.html">context switch</a>.</figcaption>
+</figure>
+<p>The canary is written at <code>stack_base</code>, the lowest word, because x86 stacks grow toward lower addresses: a process that uses more stack than it was given reaches this word first. <code>stack_base</code> and <code>stack_size</code> stay in the PCB so that the stack can be found and freed later.</p>
+
+<h2>Freeing a stack: process_reap</h2>
+<pre data-src="src/process.c#process_reap"></pre>
+<p>A process cannot free its own stack: it is running on it, and the very next push (a call, an interrupt) would write into memory that may already belong to someone else. So <a data-ref="src/process.c#process_exit"></a> only marks the process <code>TERMINATED</code> and switches away. Later, another process runs <a data-ref="src/process.c#process_reap"></a>: the null process does it in its idle loop in <a data-ref="src/kernel.c#kmain"></a>, and <code>process_create</code> does it before looking for a free table slot. For each terminated process it calls <code>kfree_all(pid)</code> for the heap, then <code>stack_free(p->stack_base)</code>, and moves the entry to <code>FREE</code>. A terminated process is never <code>current</code>, so its stack is not in use.</p>
+<p>The real <code>mem</code> output on <a href="memory.html">heap allocator</a> shows the effect: 4 / 64 slots while <code>memdemo</code> runs (shell 2 + memdemo 2), 2 / 64 after it was reaped.</p>
+
+<h2>Detecting stack overflow: the canary</h2>
+<pre data-src="src/process.c#process_stack_ok"></pre>
+<p><a data-ref="src/process.c#process_stack_ok"></a> reads the lowest word and compares it with <a data-ref="src/process.h#STACK_CANARY"></a>. The null process has no <code>stack_base</code> (it runs on the boot stack from <code>boot.S</code>) and always reports OK. The only caller is <a data-ref="src/process.c#process_print_table"></a>: the <code>ps</code> command prints <code>ok</code> or <code>SMASHED</code> in the STACK column.</p>
+<pre data-lang="sh">
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     337         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+</pre>
+<div class="callout warn"><b>Detection, not protection</b><p>kacchiOS has no paging, so there is no guard page and no fault when a stack overflows. Overflowing slot <i>i</i> silently writes into slot <i>i</i>−1, the top of another process's stack, where its saved registers live; overflowing slot 0 writes into the last bytes of the heap. The canary only notices afterwards, only if the overflow actually wrote over the lowest word (a large local array can jump past it), and only when someone runs <code>ps</code>. The scheduler does not check it.</p></div>
+
+<h2>Try it: slot table model</h2>
+<div class="demo" id="st-demo">
+<header>Model: a JavaScript port of stack_alloc and stack_free, not the compiled C</header>
+<div class="body">
+<div class="row">
+  <label>STACK_SLOTS (fewer than 64 to keep it readable)<input type="number" id="st-slots" value="16" min="2" max="64"></label>
+  <button id="st-init">reset (shell holds slots 0-1)</button>
+</div>
+<div class="row">
+  <label>size in bytes<input type="number" id="st-n" value="8192"></label>
+  <button class="primary" id="st-alloc">stack_alloc(size)</button>
+  <label>base (click a yellow slot to fill)<input type="text" id="st-base" placeholder="0x0020a000"></label>
+  <button id="st-free">stack_free(base)</button>
+</div>
+<div class="sl-row" id="st-slots-view"></div>
+<div class="out" id="st-out"></div>
+<p class="note">Same rules as <code>memory.c</code>: <code>STACK_ROUND</code> to 4 KB slots, first fit with the <code>start += len</code> skip, <code>slot_run</code> holding <code>n</code> / <code>FF</code> / <code>0</code>. Addresses start at <code>0x0020a000</code> as in the real build. The log lists the starts the search actually tried. Things to try: allocate 8192 three times, free the middle one, then allocate 4096 twice (the first lands in the hole, the second too). Allocate 12288 when only 2-slot holes exist and watch the skip jump over used slots. Ask for <code>4294967295</code> or more than the pool (<code>NULL</code>). Free the same base twice (<code>SYSERR</code>), or a base in the middle of a stack, or <code>0x0020a800</code> (not slot aligned).</p>
+</div>
+</div>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="memory.html">heap allocator</a>: <code>kmalloc</code>, <code>kfree</code>, and the self-test.</li>
+  <li><a href="process.html">process manager</a>: <code>process_create</code>, <code>process_exit</code>, <code>process_reap</code>.</li>
+  <li><a href="ctxsw.html">context switch</a>: what the seven words at the top of a new stack are for.</li>
+  <li><a href="boot.html">boot</a>: the 16 KB boot stack the null process keeps using.</li>
+  <li><a href="viva.html">viva questions</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const { esc } = DIY;
+
+  const STACK_SLOT_SIZE = 4096, stack_region = 0x20a000;
+  let STACK_SLOTS, slot_run;
+  const STACK_ROUND = (sz) => (Math.floor(((sz + STACK_SLOT_SIZE - 1) >>> 0) / STACK_SLOT_SIZE) * STACK_SLOT_SIZE) >>> 0;
+  const p = (a) => "0x" + (a >>> 0).toString(16).padStart(8, "0");
+  const OK = 0, SYSERR = -1;
+
+  function stack_alloc(size, tried) {
+    if (size === 0 || size > STACK_SLOTS * STACK_SLOT_SIZE) return 0;
+    const need = STACK_ROUND(size) / STACK_SLOT_SIZE;
+    if (need > STACK_SLOTS || need >= 0xFF) return 0;
+    for (let start = 0; start + need <= STACK_SLOTS; start++) {
+      tried.push(start);
+      let len = 0;
+      while (len < need && slot_run[start + len] === 0) len++;
+      if (len === need) {
+        slot_run[start] = need;
+        for (let i = 1; i < need; i++) slot_run[start + i] = 0xFF;
+        return stack_region + start * STACK_SLOT_SIZE;
+      }
+      start += len;
+    }
+    return 0;
+  }
+
+  function stack_free(base, why) {
+    if (base < stack_region || base >= stack_region + STACK_SLOTS * STACK_SLOT_SIZE ||
+        (base - stack_region) % STACK_SLOT_SIZE !== 0) {
+      why.push("outside the region or not slot aligned");
+      return SYSERR;
+    }
+    const start = (base - stack_region) / STACK_SLOT_SIZE;
+    const n = slot_run[start];
+    if (n === 0 || n === 0xFF) {
+      why.push(n === 0 ? "slot " + start + " is free (double free?)" : "slot " + start + " is inside a stack, not its start");
+      return SYSERR;
+    }
+    for (let i = 0; i < n; i++) slot_run[start + i] = 0;
+    return OK;
+  }
+
+  const log = [];
+  const say = (s) => { log.push(s); if (log.length > 12) log.shift(); };
+  function draw() {
+    $("st-slots-view").innerHTML = slot_run.map((v, i) =>
+      `<div class="${v === 0 ? "" : v === 0xFF ? "c" : "s"}" data-base="${p(stack_region + i * STACK_SLOT_SIZE)}" title="${p(stack_region + i * STACK_SLOT_SIZE)}"><small>slot ${i}</small>${v === 0xFF ? "FF" : v}</div>`).join("");
+    const used = slot_run.filter((v) => v).length;
+    $("st-out").textContent = `slot_run = [${slot_run.map((v) => v === 0xFF ? "FF" : v).join(", ")}]\nStacks: ${used} / ${STACK_SLOTS} slots used (4 KB each)\n\n` + log.join("\n");
+  }
+  function init() {
+    STACK_SLOTS = Math.min(64, Math.max(2, Math.floor(Number($("st-slots").value)) || 16));
+    $("st-slots").value = STACK_SLOTS;
+    slot_run = new Array(STACK_SLOTS).fill(0);
+    log.length = 0;
+    const r = stack_alloc(8192, []);
+    say(`shell: stack_alloc(8192) = ${p(r)}  (as after boot)`);
+    draw();
+  }
+  $("st-init").onclick = init;
+  $("st-alloc").onclick = () => {
+    const size = Number($("st-n").value) >>> 0;
+    const tried = [];
+    const r = stack_alloc(size, tried);
+    say(`stack_alloc(${size}) = ${r ? p(r) : "NULL"}   [need ${size ? STACK_ROUND(size) / STACK_SLOT_SIZE : 0} slots; starts tried: ${tried.join(", ") || "none"}]`);
+    if (r) $("st-base").value = p(r);
+    draw();
+  };
+  $("st-free").onclick = () => {
+    const v = $("st-base").value.trim();
+    const base = /^0x/i.test(v) ? parseInt(v, 16) : Number(v);
+    if (Number.isNaN(base)) { say("base must be a number, e.g. 0x0020a000"); draw(); return; }
+    const why = [];
+    const r = stack_free(base, why);
+    say(`stack_free(${p(base)}) = ${r === OK ? "OK" : "SYSERR (" + why.join("; ") + ")"}`);
+    draw();
+  };
+  $("st-slots-view").onclick = (e) => { const d = e.target.closest("[data-base]"); if (d && d.className) $("st-base").value = d.dataset.base; };
+  init();
+})();
+</script>
+</body>
+</html>
