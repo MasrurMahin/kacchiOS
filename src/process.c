@@ -158,6 +158,7 @@ int process_set_priority(int pid, int prio) {
         return SYSERR;
     }
     p->base_prio = p->prio = prio;
+    sched_check_preempt();
     irq_restore(flags);
     return OK;
 }
@@ -180,4 +181,46 @@ void process_print_table(void) {
                 p->pid, p->name, state_names[p->state], p->prio, p->base_prio,
                 p->cpu_ticks, process_stack_ok(i) ? "ok" : "SMASHED", p->msg_count);
     }
+}
+int send(int pid, int32_t value) {
+    uint32_t flags = irq_save();
+    pcb_t* p = process_get(pid);
+    if (!p || pid == 0 || p->state == PR_TERMINATED || p->msg_count == MSGQ_LEN) {
+        irq_restore(flags);
+        return SYSERR;
+    }
+    uint32_t tail = (p->msg_head + p->msg_count) % MSGQ_LEN;
+    p->msgq[tail].value = value;
+    p->msgq[tail].sender = current->pid;
+    p->msg_count++;
+    if (p->state == PR_BLOCKED) {
+        process_set_state(p, PR_READY);
+        sched_check_preempt();
+    }
+    irq_restore(flags);
+    return OK;
+}
+int try_receive(int32_t* value, int32_t* sender) {
+    uint32_t flags = irq_save();
+    if (current->msg_count == 0) {
+        irq_restore(flags);
+        return SYSERR;
+    }
+    message_t m = current->msgq[current->msg_head];
+    current->msg_head = (current->msg_head + 1) % MSGQ_LEN;
+    current->msg_count--;
+    irq_restore(flags);
+    if (value) *value = m.value;
+    if (sender) *sender = m.sender;
+    return OK;
+}
+int32_t receive(int32_t* sender) {
+    int32_t value;
+    uint32_t flags = irq_save();
+    while (try_receive(&value, sender) != OK) {
+        process_set_state(current, PR_BLOCKED);
+        resched();
+    }
+    irq_restore(flags);
+    return value;
 }

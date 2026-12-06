@@ -63,4 +63,7 @@ int         process_set_priority(int pid, int prio);
 int         process_count(void);
 int         process_stack_ok(int pid);
 void        process_print_table(void);
+int     send(int pid, int32_t value);
+int32_t receive(int32_t* sender);
+int     try_receive(int32_t* value, int32_t* sender);
 #endif
