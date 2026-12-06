@@ -1,6 +1,8 @@
 #include "interrupt.h"
 #include "io.h"
 #include "serial.h"
+#include "process.h"
+#include "scheduler.h"
 
 typedef struct __attribute__((packed)) {
     uint16_t limit_low, base_low;
@@ -91,12 +93,29 @@ void interrupts_init(void) {
     pit_init(TICK_HZ);
 }
 
+static const char* exception_names[32] = {
+    "Divide by zero", "Debug", "NMI", "Breakpoint", "Overflow", "Bound range",
+    "Invalid opcode", "Device not available", "Double fault", "Coprocessor overrun",
+    "Invalid TSS", "Segment not present", "Stack fault", "General protection",
+    "Page fault", "Reserved", "x87 FPU error", "Alignment check", "Machine check",
+    "SIMD FP", "Virtualization", "Control protection", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved", "Hypervisor injection",
+    "VMM communication", "Security", "Reserved"
+};
 void exception_handler(int_frame_t* f) {
-    (void)f;
-    serial_puts("\n[CPU] unhandled fault - system halted\n");
-    for (;;) __asm__ volatile ("cli; hlt");
+    kprintf("\n[CPU] exception %u (%s) in process %d '%s' at eip=%p\n",
+            f->int_no, exception_names[f->int_no], current->pid, current->name, f->eip);
+    if (current->pid == 0) {
+        kprintf("[CPU] the null process faulted - system halted\n");
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
+    kprintf("[CPU] terminating process %d\n", current->pid);
+    process_set_state(current, PR_TERMINATED);
+    resched();
 }
 void irq_handler(uint32_t irq) {
     if (irq == 4) serial_irq();
     pic_eoi(irq);
+    if (irq == 0) sched_tick();
+    else sched_check_preempt();
 }
