@@ -104,7 +104,7 @@
         let m;
         if ((m = at(/\s+/y))) push("", m);
         else if ((m = at(/\/\/[^\n]*/y))) push("t-com", m);
-        else if ((m = at(/\/\*[\s\S]*?\*\
+        else if ((m = at(/\/\*[\s\S]*?\*\//y))) push("t-com", m);
         else if ((m = at(/#\s*\w+/y))) push("t-attr", m);
         else if ((m = at(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/y))) push("t-str", m);
         else if ((m = at(/0[xX][\da-fA-F]+[uUlL]*|\d+(?:\.\d+)?[uUlL]*/y))) push("t-num", m);
@@ -125,7 +125,7 @@
       while (i < text.length) {
         let m;
         if ((m = at(/\s+/y))) push("", m);
-        else if ((m = at(/\/\*[\s\S]*?\*\
+        else if ((m = at(/\/\*[\s\S]*?\*\//y))) push("t-com", m);
         else if ((m = at(/"(?:\\.|[^"\\\n])*"/y))) push("t-str", m);
         else if ((m = at(/%\w+/y))) push("t-prop", m);
         else if ((m = at(/\$-?(?:0x[\da-fA-F]+|\d+|\w+)/y))) push("t-num", m);
@@ -145,7 +145,7 @@
         let m;
         if ((m = at(/\s+/y))) push("", m);
         else if ((m = at(/\/\/[^\n]*/y))) push(/ponytail:/.test(m) ? "t-com t-ponytail" : "t-com", m);
-        else if ((m = at(/\/\*[\s\S]*?\*\
+        else if ((m = at(/\/\*[\s\S]*?\*\//y))) push("t-com", m);
         else if ((m = at(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/y))) push("t-str", m), (last = "s");
         else if ((m = at(/`(?:\\[\s\S]|\$\{(?:[^{}`]|\{[^{}]*\})*\}|[^`\\])*`/y))) push("t-str", m), (last = "s");
         else if (REGEX_BEFORE.test(last) && (m = at(/\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[dgimsuyv]*/y))) push("t-re", m), (last = "r");
@@ -171,7 +171,7 @@
     }
     const rules = {
       css: [
-        [/\/\*[\s\S]*?\*\
+        [/\/\*[\s\S]*?\*\//y, "t-com"], [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, "t-str"], [/@[\w-]+/y, "t-kw"],
         [/#[\da-fA-F]{3,8}\b/y, "t-num"], [/-?\d*\.?\d+(?:px|em|rem|s|ms|%|fr|ch|vh|vw|deg)?/y, "t-num"],
         [/[\w-]+(?=\s*:[^{;]*[;}])/y, "t-prop"], [/::?[\w-]+/y, "t-fn"], [/[\w-]+(?=\()/y, "t-fn"], [/[\w-]+/y, ""], [/\s+/y, ""], [/./y, ""],
       ],
@@ -536,7 +536,7 @@
             h("span", { class: `kind k-${s.kind}` }, s.kind === "function" ? "fn" : s.kind), s.parent ? `${s.name}` : s.name)),
         syms.length ? h("label", {}, h("input", { type: "checkbox", checked: showLocals, onchange: (e) => { store.set("diy.locals", e.target.checked ? "1" : "0"); render(); } }), " show locals and enum variants") : h("span", { style: "color:var(--faint);padding:4px" }, "No declarations indexed for this file type."));
       const code = codeBlock(file, 1, undefined, { ids: true, local: true, select });
-      const fileDoc = /^\/\*\*?([\s\S]*?)\*\
+      const fileDoc = /^\/\*\*?([\s\S]*?)\*\//.exec(D.files[file].text)?.[1].replace(/^\s*\* ?/gm, "").trim();
       article.replaceChildren(
         h("div", { class: "src-head" },
           h("h1", {}, file),
@@ -617,7 +617,7 @@
       const term = q.value.toLowerCase();
       const rows = [];
       for (const [f, syms] of Object.entries(D.symbols)) {
-        if (!tests.checked && /^tests\
+        if (!tests.checked && /^tests\//.test(f)) continue;
         const keep = syms.filter((s) => boxes[s.kind]?.checked && (!exportedOnly.checked || s.exported) &&
           (locals.checked || !s.parent) &&
           (!term || `${s.parent || ""}.${s.name} ${f}`.toLowerCase().includes(term)));
