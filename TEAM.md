@@ -37,12 +37,18 @@ The documentation sidebar marks the pages about new files with a NEW badge.
 | State transition | Rafiul-Ovi |
 | Process termination | MasrurMahin |
 | Utility functions | Rafiul-Ovi |
-| Add more states (BLOCKED, SLEEPING) | Rafiul-Ovi |
+| Add more states (BLOCKED, SLEEPING) | Rafiul-Ovi, with noushadjaman (`console_getc` blocks on a key) |
 | Inter-process communication | Rafiul-Ovi |
 | Clear policy to schedule | tanjid303 |
 | Configurable time quantum | tanjid303 |
 | Implement aging | tanjid303 |
 | Context switch | shu-vro |
+
+Every item above is also demonstrated from the shell and checked by the
+QEMU test, so all 15 need noushadjaman's `shell.c` demos, `kprintf` output
+and `tests/qemu_test.py` assertions to be presentable. His own area -
+interrupt-driven console input, `kprintf`, the shell and the test harness -
+is the layer the checklist is shown through rather than an item of its own.
 
 See [Checklist mapping](https://shu-vro.github.io/kacchiOS/checklist.html)
 for the code behind each item.
