@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shell commands — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Shell commands</h1>
+<p class="tagline">Every command the kacchiOS shell accepts, what kernel function it calls, its error messages, real output, and a guided demo for the viva.</p>
+<p class="hatnote">How the shell itself works (line reading, blocking for input, its place among the processes) is on <a href="kernel-shell.html">kmain and shell</a>.</p>
+
+<p class="lead">The shell is process 1, created by <a data-ref="src/kernel.c#kmain"></a> with priority 31. <a data-ref="src/shell.c#shell_main"></a> prints <code>kacchiOS&gt; </code>, reads a line with <a data-ref="src/shell.c#read_line"></a>, splits it on spaces with <a data-ref="src/shell.c#split"></a>, and passes the words to <a data-ref="src/shell.c#execute"></a>, a chain of <code>strcmp</code> tests. Every transcript on this page is real output from <code>src/kernel.elf</code> in QEMU, typed the way <a data-ref="tests/qemu_test.py#main"></a> does: wait for the prompt, then send one character every 10 ms.</p>
+
+<h2 id="input">Typing at the prompt</h2>
+<ul>
+  <li>A line holds at most 127 characters (<a data-ref="src/shell.c#MAX_INPUT"></a> minus the terminator); extra characters are ignored.</li>
+  <li><kbd>Backspace</kbd> (<code>0x08</code>) and <kbd>Delete</kbd> (<code>0x7F</code>) erase one character. Other control characters are dropped. <kbd>Enter</kbd> sends <code>\r</code> or <code>\n</code>; either ends the line.</li>
+  <li>Words are separated by spaces only (not tabs). Leading, trailing and repeated spaces are fine. At most 4 words are parsed (<a data-ref="src/shell.c#MAX_ARGS"></a>); extra words are ignored, so <code>help me please</code> prints the help.</li>
+  <li>Numbers go through <a data-ref="src/string.c#atoi"></a>, which stops at the first non-digit and returns 0 for text. So <code>kill abc</code> means <code>kill 0</code>, and <code>run hog abc</code> means priority 0.</li>
+  <li>Output from other processes can appear in the middle of what you are typing. Only the screen is mixed up; the line buffer is not. For example <code>run cou[hog 2] cpu=50 ticks, uptime=73</code> followed by <code>nter</code> still runs <code>run counter</code>.</li>
+</ul>
+
+<h2 id="reference">Command reference</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Command</th><th>Calls</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><a href="#help"><code>help</code></a></td><td><a data-ref="src/shell.c#cmd_help"></a></td><td>none</td></tr>
+<tr><td><a href="#ps"><code>ps</code></a></td><td><a data-ref="src/process.c#process_print_table"></a></td><td>none</td></tr>
+<tr><td><a href="#mem"><code>mem</code></a></td><td><a data-ref="src/memory.c#mem_print"></a></td><td>none</td></tr>
+<tr><td><a href="#run"><code>run &lt;demo&gt; [prio]</code></a></td><td><a data-ref="src/shell.c#cmd_run"></a> → <a data-ref="src/shell.c#spawn"></a> → <a data-ref="src/process.c#process_create"></a></td><td>usage, bad priority, unknown demo, table or stack memory full</td></tr>
+<tr><td><a href="#kill"><code>kill &lt;pid&gt;</code></a></td><td><a data-ref="src/process.c#process_kill"></a></td><td>usage, shell itself, no such process</td></tr>
+<tr><td><a href="#prio"><code>prio &lt;pid&gt; &lt;n&gt;</code></a></td><td><a data-ref="src/process.c#process_set_priority"></a></td><td>usage, bad pid or priority</td></tr>
+<tr><td><a href="#send"><code>send &lt;pid&gt; &lt;n&gt;</code></a></td><td><a data-ref="src/process.c#send"></a></td><td>usage, bad pid or full queue</td></tr>
+<tr><td><a href="#quantum"><code>quantum [ticks]</code></a></td><td><a data-ref="src/scheduler.c#sched_set_quantum"></a>, <a data-ref="src/scheduler.c#sched_get_quantum"></a></td><td>out of range 1 to 1000</td></tr>
+<tr><td><a href="#aging-cmd"><code>aging [on|off]</code></a></td><td><a data-ref="src/scheduler.c#sched_set_aging"></a>, <a data-ref="src/scheduler.c#sched_get_aging"></a></td><td><code>usage: aging [on|off]</code> for any other word</td></tr>
+<tr><td><a href="#stats"><code>stats</code></a></td><td><a data-ref="src/shell.c#cmd_stats"></a></td><td>none</td></tr>
+<tr><td><a href="#memtest"><code>memtest</code></a></td><td><a data-ref="src/memory.c#mem_get_stats"></a>, <a data-ref="src/memory.c#mem_selftest"></a></td><td>heap not empty</td></tr>
+<tr><td><a href="#shutdown"><code>shutdown</code></a></td><td><a data-ref="src/io.h#outw"></a> to port <code>0x604</code></td><td>none</td></tr>
+</tbody>
+</table>
+</div>
+<p>Anything else prints <code>unknown command 'foo' (try 'help')</code>.</p>
+
+<h3 id="help">help</h3>
+<p>Prints the command list. The tick length in the <code>quantum</code> line is computed from <a data-ref="src/interrupt.h#TICK_HZ"></a>.</p>
+<pre data-lang="sh">kacchiOS> help
+Commands:
+  help                 this list
+  ps                   process table
+  mem                  heap and stack usage
+  run &lt;demo&gt; [prio]    start a demo process (prio 1-31, default 10)
+      demos: hog counter ipc listener mem aging crash
+  kill &lt;pid&gt;           terminate a process
+  prio &lt;pid&gt; &lt;n&gt;       change priority
+  send &lt;pid&gt; &lt;n&gt;       send a message to a process
+  quantum [ticks]      show or set the time quantum (1 tick = 10 ms)
+  aging [on|off]       show or toggle aging
+  stats                ticks, context switches, uptime
+  memtest              rerun the allocator self-test
+  shutdown             power off (QEMU)</pre>
+
+<h3 id="ps">ps</h3>
+<p>Prints every slot that is not FREE: pid, name, state, effective priority (PRIO), base priority (BASE), timer ticks of CPU used, whether the stack canary is intact (<code>ok</code> or <code>SMASHED</code>, from <a data-ref="src/process.c#process_stack_ok"></a>), and queued messages. The shell always shows as CURRENT, because it is the process running <code>ps</code>. The null process always shows READY while the shell runs.</p>
+<pre data-lang="sh">kacchiOS> ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     12          ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    hog             TERMINATED  10    10    107         ok      0
+3    hog             READY       10    10    64          ok      0
+4    counter         SLEEPING    10    10    0           ok      0</pre>
+<p>The second table was taken right after <code>kill 2</code> while two hogs were busy: pid 2 stays TERMINATED until the reaper runs. The null process's CPU column counts the ticks it spent idle.</p>
+
+<h3 id="mem">mem</h3>
+<p>Prints heap totals, stack slot usage and up to 16 heap blocks with their payload address, size and owner pid. Addresses are payload addresses, 24 bytes past each header.</p>
+<pre data-lang="sh">kacchiOS> mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free</pre>
+<p>1048552 is 1 MB minus one 24-byte header. The 2 slots are the shell's 8 KB stack; the null process uses the boot stack, which is not in the pool.</p>
+
+<h3 id="run">run &lt;demo&gt; [prio]</h3>
+<p>Starts a demo process. The priority defaults to 10 and must be 1 to 31. Each demo gets the default 8 KB stack. <a data-ref="src/shell.c#spawn"></a> prints <code>created 'name' pid N priority P</code>, or <code>could not create 'name' (table or stack memory full)</code>.</p>
+<pre data-lang="sh">kacchiOS> run
+usage: run &lt;demo&gt; [prio]
+kacchiOS> run xyz
+unknown demo 'xyz'
+kacchiOS> run hog 40
+priority must be 1-31</pre>
+<p>Demos run at priority 10 by default, below the shell, so the prompt usually comes back before the demo prints anything. See <a href="#demos">Demos</a> below.</p>
+
+<h3 id="kill">kill &lt;pid&gt;</h3>
+<p>Terminates a process. The shell refuses its own pid; <a data-ref="src/process.c#process_kill"></a> refuses pid 0, pids out of range, and FREE or TERMINATED slots. The memory is freed later by the reaper.</p>
+<pre data-lang="sh">kacchiOS> kill 2
+killed pid 2
+kacchiOS> kill 1
+the shell cannot kill itself
+kacchiOS> kill 9
+cannot kill pid 9
+kacchiOS> kill 0
+cannot kill pid 0
+kacchiOS> kill
+usage: kill &lt;pid&gt;</pre>
+
+<h3 id="prio">prio &lt;pid&gt; &lt;n&gt;</h3>
+<p>Sets both base and effective priority (dropping any aging bonus). Fails for pid 0, a FREE or TERMINATED pid, or a priority outside 1 to 31. If the change makes a READY process outrank the shell, it preempts.</p>
+<pre data-lang="sh">kacchiOS> prio 3 25
+ok
+kacchiOS> prio 9 5
+failed (pid must exist, priority 1-31)
+kacchiOS> prio 1 0
+failed (pid must exist, priority 1-31)
+kacchiOS> prio
+usage: prio &lt;pid&gt; &lt;n&gt;</pre>
+
+<h3 id="send">send &lt;pid&gt; &lt;n&gt;</h3>
+<p>Sends the integer <code>n</code> to a process's message queue, with the shell (pid 1) as sender. It fails if the pid is FREE or TERMINATED or its 8-message queue is full. Only <code>listener</code> and <code>consumer</code> ever read messages; to other processes, messages just pile up (see the MSGS column of <code>ps</code>).</p>
+<pre data-lang="sh">kacchiOS> send 2 42
+sent
+kacchiOS> [listener 2] message 42 from pid 1
+...
+kacchiOS> send 3 15
+send failed (no such process or its queue is full)
+kacchiOS> send
+usage: send &lt;pid&gt; &lt;n&gt;</pre>
+<p>Messages to pid 0 are refused, because the null process never calls <a data-ref="src/process.c#receive"></a>:</p>
+<pre data-lang="sh">kacchiOS> send 0 5
+send failed (no such process or its queue is full)</pre>
+
+<h3 id="quantum">quantum [ticks]</h3>
+<p>With no argument, shows the quantum. With a number from 1 to 1000, sets it first. One tick is 10 ms.</p>
+<pre data-lang="sh">kacchiOS> quantum
+quantum = 5 ticks (50 ms)
+kacchiOS> quantum 2
+quantum = 2 ticks (20 ms)
+kacchiOS> quantum 0
+quantum must be 1-1000 ticks
+kacchiOS> quantum 1001
+quantum must be 1-1000 ticks</pre>
+
+<h3 id="aging-cmd">aging [on|off]</h3>
+<p>With no argument, shows whether aging is on (it is on at boot). With <code>on</code> or <code>off</code>, sets it first. Any other word prints a usage message and changes nothing.</p>
+<pre data-lang="sh">kacchiOS> aging
+aging is on
+kacchiOS> aging off
+aging is off
+kacchiOS> aging xyz
+usage: aging [on|off]</pre>
+
+<h3 id="stats">stats</h3>
+<p>Uptime from the tick counter, the number of context switches (only real switches, counted in <a data-ref="src/scheduler.c#resched"></a>), the quantum, aging, and the number of non-FREE processes. The null process and the shell are always counted.</p>
+<pre data-lang="sh">kacchiOS> stats
+uptime 1.73 s, 173 ticks, 37 context switches, quantum 5, aging on, 2 processes</pre>
+<p>Even an idle system counts switches: each key press wakes the shell from the null process and each blocked read switches back, so typing costs about two switches per character.</p>
+
+<h3 id="memtest">memtest</h3>
+<p>Reruns the boot-time allocator self-test, but only when no heap block is in use, because <a data-ref="src/memory.c#mem_selftest"></a> compares the heap before and after. Otherwise it prints <code>memtest needs an empty heap (N blocks in use)</code>. Only <code>run mem</code> allocates heap blocks, and they are freed when it is reaped.</p>
+<pre data-lang="sh">kacchiOS> memtest
+[mem] selftest passed (0 failures)</pre>
+
+<h3 id="shutdown">shutdown</h3>
+<p>Prints <code>bye</code> and writes <code>0x2000</code> to port <code>0x604</code>, QEMU's ACPI power-off port, which makes QEMU exit. It then disables interrupts and halts in a loop, because QEMU stops a moment after the write; on a machine without that port the system simply stays halted.</p>
+<pre data-lang="sh">kacchiOS> shutdown
+bye</pre>
+
+
+<h2 id="demos">Demos</h2>
+<p>All demos are functions in <code>shell.c</code>, started by <a data-ref="src/shell.c#cmd_run"></a>. Pids in the transcripts depend on what else is running; the first free slot from pid 1 is used.</p>
+
+<h3 id="demo-hog">run hog</h3>
+<p><a data-ref="src/shell.c#demo_hog"></a> loops without ever sleeping or yielding until it has used 300 ticks of CPU, printing every 50 ticks. Only the timer can take the CPU away from it. <b>Watch for:</b> two hogs at the same priority alternating (round robin), the shell still answering instantly, and <code>ps</code> showing one hog READY while the other runs.</p>
+<pre data-lang="sh">kacchiOS> run hog
+created 'hog' pid 2 priority 10
+kacchiOS> [hog 2] started, needs 300 ticks of CPU
+run hog
+created 'hog' pid 3 priority 10
+kacchiOS> [hog 3] started, needs 300 ticks of CPU
+[hog 2] cpu=50 ticks, uptime=249
+[hog 3] cpu=50 ticks, uptime=290
+[hog 2] cpu=100 ticks, uptime=349
+[hog 3] cpu=100 ticks, uptime=390
+...
+[hog 2] done
+[hog 3] done</pre>
+
+<h3 id="demo-counter">run counter</h3>
+<p><a data-ref="src/shell.c#demo_counter"></a> prints 1 to 5, sleeping 500 ms after each. <b>Watch for:</b> <code>ps</code> between lines shows it SLEEPING with 0 CPU ticks: it uses almost no CPU.</p>
+<pre data-lang="sh">kacchiOS> run counter
+created 'counter' pid 2 priority 10
+kacchiOS> [counter 2] 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     275         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    counter         SLEEPING    10    10    0           ok      0
+kacchiOS> [counter 2] 2
+[counter 2] 3
+[counter 2] 4
+[counter 2] 5</pre>
+
+<h3 id="demo-ipc">run ipc</h3>
+<p>Creates a consumer (<a data-ref="src/shell.c#demo_consumer"></a>) that receives 5 messages, then a producer (<a data-ref="src/shell.c#demo_producer"></a>) that sends 1, 4, 9, 16, 25 to it, 200 ms apart, retrying every 10 ms if the queue is full. If the consumer is gone (FREE or TERMINATED) while the producer is retrying, the producer prints a message and stops. Both get the given priority. <b>Watch for:</b> each <code>sent</code> line comes before the matching <code>got</code> line. The consumer was BLOCKED in <a data-ref="src/process.c#receive"></a>; <code>send</code> makes it READY, but with equal priority it does not preempt, so it runs only when the producer goes to sleep.</p>
+<pre data-lang="sh">kacchiOS> run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS> [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+[producer 3] sent 4 to pid 2
+[consumer 2] got 4 from pid 3
+[producer 3] sent 9 to pid 2
+[consumer 2] got 9 from pid 3
+[producer 3] sent 16 to pid 2
+[consumer 2] got 16 from pid 3
+[producer 3] sent 25 to pid 2
+[consumer 2] got 25 from pid 3
+[consumer 2] done</pre>
+<p>Killing the consumer early stops the producer:</p>
+<pre data-lang="sh">kacchiOS> run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS> [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+kill 2
+killed pid 2
+kacchiOS> [producer 3] consumer 2 is gone, stopping</pre>
+
+<h3 id="demo-listener">run listener</h3>
+<p><a data-ref="src/shell.c#demo_listener"></a> receives messages forever and prints each one. Use it with <code>send</code>, and stop it with <code>kill</code>. <b>Watch for:</b> it sits BLOCKED with 0 CPU ticks between messages.</p>
+<pre data-lang="sh">kacchiOS> run listener
+created 'listener' pid 2 priority 10
+kacchiOS> send 2 42
+sent
+kacchiOS> [listener 2] message 42 from pid 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     947         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    listener        BLOCKED     10    10    0           ok      0
+kacchiOS> kill 2
+killed pid 2</pre>
+
+<h3 id="demo-mem">run mem</h3>
+<p><a data-ref="src/shell.c#demo_mem"></a> (process name <code>memdemo</code>) allocates 100, 200 and 300 bytes, frees the 200-byte block, allocates 150, frees two blocks, prints the heap, and exits without freeing the 300-byte block. <b>Watch for:</b> <code>d</code> gets the same address as <code>b</code> (best fit); the first free block is 328 bytes (coalescing); the 304-byte block owned by pid 2 is gone at the next <code>mem</code> (reclaimed at exit); stack slots go from 4 back to 2.</p>
+<pre data-lang="sh">kacchiOS> run mem
+created 'memdemo' pid 2 priority 10
+kacchiOS> [mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+[mem 2] freed b
+[mem 2] d=0x0010a098 (150) -> best fit reused b's hole
+[mem 2] freed a and d (neighbours merge into one free block)
+[mem 2] exiting WITHOUT freeing c; the kernel reclaims it
+Heap  : 304 bytes used in 1 blocks, 1048200 bytes free in 2 blocks (largest 1047872)
+Stacks: 4 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018       328 bytes  free
+  0x0010a178       304 bytes  pid 2
+  0x0010a2c0   1047872 bytes  free
+mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free</pre>
+
+<h3 id="demo-aging">run aging</h3>
+<p>Checks the priority argument but does not use it. Creates <code>hog-hi</code> (<a data-ref="src/shell.c#demo_hog"></a> needing 600 ticks, priority 20) and <code>low</code> (<a data-ref="src/shell.c#demo_low"></a>, priority 2), which prints three times. After each print it computes until it has been preempted once, or for 20 of its own ticks if nothing else wants the CPU. <b>Watch for:</b> with aging on, <code>low</code> gets a round about every 185 ticks, all before the hog is done (it needs 18 aging steps of 10 ticks to climb from 2 to 20, then waits for the hog's quantum to end). Run <code>aging off</code> and repeat: <code>low</code> starves until the hog is done, then its rounds are 20 ticks apart.</p>
+<pre data-lang="sh">kacchiOS> run aging
+aging is ON: 'low' (prio 2) competes with a CPU hog (prio 20)
+created 'hog-hi' pid 2 priority 20
+created 'low' pid 3 priority 2
+kacchiOS> [hog-hi 2] started, needs 600 ticks of CPU
+[hog-hi 2] cpu=50 ticks, uptime=1192
+[hog-hi 2] cpu=100 ticks, uptime=1242
+[hog-hi 2] cpu=150 ticks, uptime=1292
+[low 3] got the CPU at tick 1322 (round 1)
+[hog-hi 2] cpu=200 ticks, uptime=1347
+...
+[low 3] got the CPU at tick 1507 (round 2)
+...
+[low 3] got the CPU at tick 1692 (round 3)
+[hog-hi 2] cpu=550 ticks, uptime=1707
+[hog-hi 2] done
+[low 3] done</pre>
+<pre data-lang="sh">kacchiOS> aging off
+aging is off
+kacchiOS> run aging
+aging is OFF: 'low' (prio 2) competes with a CPU hog (prio 20)
+...
+[hog-hi 2] cpu=600 ticks, uptime=664
+[hog-hi 2] done
+[low 3] got the CPU at tick 664 (round 1)
+[low 3] got the CPU at tick 684 (round 2)
+[low 3] got the CPU at tick 704 (round 3)
+[low 3] done</pre>
+
+<h3 id="demo-crash">run crash</h3>
+<p><a data-ref="src/shell.c#demo_crash"></a> divides by zero in inline assembly, so the compiler cannot remove the division. <b>Watch for:</b> the exception names the process, only that process dies, <code>unreachable</code> is never printed, and the prompt keeps working.</p>
+<pre data-lang="sh">kacchiOS> run crash
+created 'crash' pid 2 priority 10
+kacchiOS> [crash 2] dividing by zero...
+
+[CPU] exception 0 (Divide by zero) in process 2 'crash' at eip=0x00102922
+[CPU] terminating process 2</pre>
+
+<h2 id="guided-demo">Guided demo for the viva</h2>
+<p>This order shows every checklist item in about two minutes. The output below is one continuous real session, typed in this order right after boot; pids will match if you do the same.</p>
+<ol>
+  <li><code>ps</code>: the process table with the null process and the shell. <i>Process table, utility functions.</i></li>
+  <li><code>mem</code>: one free heap block, 2 stack slots in use. <i>Memory layout.</i></li>
+  <li><code>run mem</code>, then <code>mem</code>: allocation, best fit, coalescing, leak reclaimed. <i>Stack and heap allocation and deallocation, optimized allocation.</i></li>
+  <li><code>run counter</code>, then <code>ps</code>: a SLEEPING process. <i>Process creation, state transition, extra states.</i></li>
+  <li><code>run ipc</code>: producer and consumer. <i>IPC, context switch.</i></li>
+  <li><code>run listener</code>, <code>send 2 42</code>, <code>ps</code>: a message from the shell; the listener BLOCKED. <i>IPC, BLOCKED state.</i></li>
+  <li><code>kill 2</code>. <i>Process termination.</i></li>
+  <li><code>run crash</code>: a fault kills only the faulting process. <i>Termination by exception.</i></li>
+  <li><code>run aging</code>: the low-priority process gets turns. Optionally repeat after <code>aging off</code>. <i>Policy, aging.</i></li>
+  <li><code>quantum 2</code>, then <code>stats</code>. <i>Configurable quantum, context switch count.</i></li>
+</ol>
+<pre data-lang="sh">kacchiOS> ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     7           ok      0
+1    shell           CURRENT     31    31    1           ok      0
+kacchiOS> mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free
+kacchiOS> run mem
+created 'memdemo' pid 2 priority 10
+kacchiOS> [mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+[mem 2] freed b
+[mem 2] d=0x0010a098 (150) -> best fit reused b's hole
+[mem 2] freed a and d (neighbours merge into one free block)
+[mem 2] exiting WITHOUT freeing c; the kernel reclaims it
+Heap  : 304 bytes used in 1 blocks, 1048200 bytes free in 2 blocks (largest 1047872)
+Stacks: 4 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018       328 bytes  free
+  0x0010a178       304 bytes  pid 2
+  0x0010a2c0   1047872 bytes  free
+mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018   1048552 bytes  free
+kacchiOS> run counter
+created 'counter' pid 2 priority 10
+kacchiOS> [counter 2] 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     275         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    counter         SLEEPING    10    10    0           ok      0
+kacchiOS> [counter 2] 2
+[counter 2] 3
+[counter 2] 4
+[counter 2] 5
+run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS> [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+...
+[consumer 2] got 25 from pid 3
+[consumer 2] done
+run listener
+created 'listener' pid 2 priority 10
+kacchiOS> send 2 42
+sent
+kacchiOS> [listener 2] message 42 from pid 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     947         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    listener        BLOCKED     10    10    0           ok      0
+kacchiOS> kill 2
+killed pid 2
+kacchiOS> run crash
+created 'crash' pid 2 priority 10
+kacchiOS> [crash 2] dividing by zero...
+
+[CPU] exception 0 (Divide by zero) in process 2 'crash' at eip=0x00102922
+[CPU] terminating process 2
+run aging
+aging is ON: 'low' (prio 2) competes with a CPU hog (prio 20)
+created 'hog-hi' pid 2 priority 20
+created 'low' pid 3 priority 2
+kacchiOS> [hog-hi 2] started, needs 600 ticks of CPU
+...
+[low 3] got the CPU at tick 1322 (round 1)
+...
+[hog-hi 2] done
+[low 3] done
+quantum 2
+quantum = 2 ticks (20 ms)
+kacchiOS> stats
+uptime 18.92 s, 1892 ticks, 263 context switches, quantum 2, aging on, 2 processes</pre>
+<div class="callout tip"><b>Wait for each demo to finish</b><p>Type the next command only after the previous demo prints its last line (<code>[counter 2] 5</code>, <code>[consumer 2] done</code>, <code>[low 3] done</code>). Otherwise the pids shift and the output interleaves. To show the quantum's effect, run <code>quantum 1</code>, two <code>run hog</code>, and compare <code>stats</code> before and after: the switch count rises by several hundred.</p></div>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="checklist.html">Checklist mapping</a>: which command demonstrates which requirement.</li>
+  <li><a href="viva.html">Viva questions</a>.</li>
+  <li><a href="kernel-shell.html">kmain and shell</a>: the shell's code.</li>
+  <li><a href="testing.html">Testing</a>: the automated run of these commands.</li>
+  <li><a href="building.html">Build, run, debug</a>: how to start QEMU.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kmain and shell — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/kernel.c and src/shell.c</h1>
+<p class="tagline">The kernel entry point that brings the system up and then idles as the null process, and the shell process with its commands and demo programs.</p>
+
+<aside class="infobox" data-file="src/kernel.c" data-title="kmain" data-context="called once by start in boot.S">
+  <span data-row="Becomes">the null process, pid 0, priority 0</span>
+  <span data-row="Starts">the shell, pid 1, priority 31, 8 KB stack</span>
+  <span data-row="Tests"><a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a> (boot lines, every demo)</span>
+</aside>
+
+<p class="lead"><a data-ref="src/kernel.c#kmain"></a> is the first C function to run. It initializes each subsystem in an order where nothing is used before it exists, turns itself into the null process, creates the shell, and then spends the rest of its life in a two-line idle loop. <a data-ref="src/shell.c#shell_main"></a> is an ordinary process at the highest priority. It reads a line, splits it into words, and dispatches to a command; the <code>run</code> command starts the demo programs that show each feature of the kernel at work.</p>
+<p class="hatnote">The step before <code>kmain</code> (Multiboot, the boot stack, clearing BSS) is on <a href="boot.html">boot</a>. A full timeline of start-up is <a href="boot-sequence.html">Life of a boot</a>. A command reference is on <a href="shell-commands.html">shell commands</a>.</p>
+
+<h2 id="kmain">kmain</h2>
+<pre data-src="src/kernel.c"></pre>
+
+<h3>Initialization order, and why</h3>
+<p><code>start</code> in <a href="source.html#src/boot.S">boot.S</a> executes <code>cli</code> before anything else, so <code>kmain</code> begins with interrupts disabled. They stay disabled until every structure an interrupt handler touches is ready.</p>
+<table>
+  <thead><tr><th>Step</th><th>What it sets up</th><th>Why here</th></tr></thead>
+  <tbody>
+    <tr><td><a data-ref="src/serial.c#serial_init"></a></td><td>COM1 at 38400 baud, 8N1, FIFO on</td><td>First, so every later step can print. It depends on nothing.</td></tr>
+    <tr><td><a data-ref="src/interrupt.c#interrupts_init"></a></td><td>GDT, IDT, PIC remap, PIT at 100 Hz</td><td>Before anything can fault: a CPU exception without an IDT would reset the machine. The PIT starts counting and the PIC unmasks IRQ 0 and 4, but with IF = 0 the CPU does not take them yet.</td></tr>
+    <tr><td><a data-ref="src/memory.c#memory_init"></a></td><td>1 MB heap, 64 stack slots</td><td>Process creation needs <code>stack_alloc</code>.</td></tr>
+    <tr><td><a data-ref="src/memory.c#mem_selftest"></a></td><td>allocator self-test</td><td>Runs while the heap is guaranteed empty, before any process can own a block. Prints <code>[mem] selftest passed (0 failures)</code>.</td></tr>
+    <tr><td><a data-ref="src/process.c#process_init"></a></td><td>empty process table; this code becomes pid 0</td><td>The timer handler dereferences <code>current</code> and walks <code>proctab</code>; both must be valid before the first tick is accepted.</td></tr>
+    <tr><td><a data-ref="src/scheduler.c#scheduler_init"></a></td><td>quantum counter; prints the policy</td><td>After the table, before the first scheduling decision.</td></tr>
+    <tr><td><a data-ref="src/serial.c#serial_enable_rx_irq"></a></td><td>UART raises IRQ 4 when a byte arrives</td><td>The IRQ 4 handler changes process states (it wakes the shell), so the process table must exist.</td></tr>
+    <tr><td><a data-ref="src/process.c#process_create"></a> (shell)</td><td>pid 1, <code>PRIO_MAX</code> = 31, 8192-byte stack</td><td>Everything it needs now exists.</td></tr>
+    <tr><td><a data-ref="src/interrupt.h#irq_enable"></a></td><td><code>sti</code> for the null process</td><td>Last. By now the shell has already run once (see below).</td></tr>
+  </tbody>
+</table>
+<p>The boot output shows the same order:</p>
+<pre data-lang="sh">========================================
+    kacchiOS - Minimal Baremetal OS
+========================================
+Hello from kacchiOS!
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+[mem] selftest passed (0 failures)
+[sched] priority + round robin, quantum 5 ticks (50 ms), aging on
+Running null process...
+
+kacchiOS shell (pid 1). Type 'help' for commands.
+kacchiOS&gt; </pre>
+
+<div class="callout"><b>The shell starts inside process_create</b><p><a data-ref="src/process.c#process_create"></a> ends with <a data-ref="src/scheduler.c#sched_check_preempt"></a>, and the new shell (31) outranks the null process (0), so <code>resched</code> switches to the shell right there, during the <code>process_create</code> call. The shell's <a data-ref="src/process.c#proc_bootstrap"></a> executes the first <code>sti</code> of the system, the shell prints its banner and prompt, and blocks in <a data-ref="src/serial.c#console_getc"></a>, which switches back to pid 0. <code>kmain</code> resumes inside <code>process_create</code> with interrupts off again (its saved EFLAGS had IF = 0), gets pid 1 back, and turns interrupts on for good with <code>irq_enable()</code>. The comment above that call says exactly this. The design goal holds: interrupts are enabled only after every subsystem is initialized.</p></div>
+
+<h3 id="null">The null process</h3>
+<p>After <a data-ref="src/process.c#process_init"></a>, the code running <code>kmain</code> on the 16 KB boot stack <em>is</em> pid 0. After <code>irq_enable()</code> it falls into the idle loop:</p>
+<ul>
+  <li><b>Lowest priority, always runnable.</b> Priority 0, never aged, never blocks or sleeps. It runs only when no other process is READY, and it is READY whenever it is not running; this is what makes the "cannot happen" guard in <a data-ref="src/scheduler.c#resched"></a> true.</li>
+  <li><b><a data-ref="src/process.c#process_reap"></a>.</b> Frees the stack and heap blocks of TERMINATED processes and returns their slots to FREE. A process cannot free the stack it is running on, so cleanup is done by someone else; idle time is a good moment for it. (<code>process_create</code> also reaps before it looks for a free slot.)</li>
+  <li><b><code>hlt</code>.</b> Stops the CPU until the next interrupt: at most 10 ms, the next timer tick. Without it the idle loop would spin and QEMU would use a full host core. After the interrupt, the loop reaps again and halts again, unless the interrupt made another process READY and <code>irq_handler</code> switched to it.</li>
+</ul>
+<p>In <code>ps</code>, the null process's CPU column is the idle time: it grows by roughly one tick for every tick nobody else wanted the CPU.</p>
+<div class="callout"><b>The null process must not fault</b><p><a data-ref="src/interrupt.c#exception_handler"></a> terminates a faulting process and reschedules. For pid 0 it cannot, since the system needs it; it prints <code>the null process faulted - system halted</code> and stops.</p></div>
+
+<h2 id="shell">The shell process</h2>
+<aside class="infobox" data-file="src/shell.c" data-title="shell" data-context="shell_main is started by kmain via process_create">
+  <span data-row="Priority">31 (<code>PRIO_MAX</code>), above anything aging can reach (30)</span>
+  <span data-row="Limits">128-byte line (<code>MAX_INPUT</code>), 4 words (<code>MAX_ARGS</code>)</span>
+</aside>
+<pre data-src="src/shell.c#shell_main"></pre>
+<p>The shell is a normal process. It has the highest priority so that it answers immediately, and it can afford it because it spends almost all its time BLOCKED waiting for a key: while you think, the demo processes run. When a key arrives, IRQ 4 makes the shell READY and <a data-ref="src/interrupt.c#irq_handler"></a> calls <code>sched_check_preempt</code>, so the shell takes the CPU at once (31 beats anything else), echoes the character, and blocks again.</p>
+
+<h3 id="read-line">read_line</h3>
+<pre data-src="src/shell.c#read_line"></pre>
+<ul>
+  <li><b>Blocking input.</b> <a data-ref="src/serial.c#console_getc"></a> returns the next byte from the buffer filled by the IRQ 4 handler; if it is empty, the shell goes BLOCKED until the next key. No polling.</li>
+  <li><b>Echo.</b> The serial terminal does not show what you type by itself; the shell sends each accepted character back with <a data-ref="src/serial.c#serial_putc"></a>.</li>
+  <li><b>Backspace.</b> Both <code>'\b'</code> (8) and DEL (<code>0x7F</code>, what most terminals send for the Backspace key) remove the last character from the buffer and print <code>"\b \b"</code>: back one column, overwrite with a space, back again. At position 0 they do nothing.</li>
+  <li><b>Filtering.</b> Only printable ASCII (32–126) is stored, and only while there is room for the terminating <code>'\0'</code> (at most 127 characters). Other control bytes and overflow are ignored.</li>
+  <li><b>End of line.</b> <code>'\r'</code> or <code>'\n'</code>. A terminal that sends <code>"\r\n"</code> produces an extra empty line, which <code>split</code> turns into zero words and the loop ignores.</li>
+</ul>
+
+<h3 id="split">split</h3>
+<pre data-src="src/shell.c#split"></pre>
+<p>The line is split in place: every space before a word is overwritten with <code>'\0'</code>, so each <code>argv[i]</code> points into <code>line</code> and needs no copying or allocation. Only spaces separate words (not tabs). At most <code>MAX_ARGS</code> (4) words are recorded; if there are more, the loop stops and the fourth word keeps the rest of the line, spaces included. No command uses more than three words, so this never matters in practice.</p>
+
+<h3 id="execute">execute: the commands</h3>
+<pre data-src="src/shell.c#execute"></pre>
+<p>The dispatcher is a chain of <code>strcmp</code> calls on the first word. Every command is a thin wrapper over a kernel function:</p>
+<table>
+  <thead><tr><th>Command</th><th>Calls</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>help</code></td><td><a data-ref="src/shell.c#cmd_help"></a></td><td>The tick length is computed from <code>TICK_HZ</code>: "1 tick = 10 ms".</td></tr>
+    <tr><td><code>ps</code></td><td><a data-ref="src/process.c#process_print_table"></a></td><td>pid, name, state, effective and base priority, CPU ticks, stack canary, queued messages.</td></tr>
+    <tr><td><code>mem</code></td><td><a data-ref="src/memory.c#mem_print"></a></td><td>Heap and stack-slot usage and the block list.</td></tr>
+    <tr><td><code>run &lt;demo&gt; [prio]</code></td><td><a data-ref="src/shell.c#cmd_run"></a></td><td>Default priority 10; 1–31 accepted.</td></tr>
+    <tr><td><code>stats</code></td><td><a data-ref="src/shell.c#cmd_stats"></a></td><td>Uptime, ticks, context switches, quantum, aging, process count.</td></tr>
+    <tr><td><code>memtest</code></td><td><a data-ref="src/memory.c#mem_selftest"></a></td><td>Refused while any heap block is in use, since the test expects an empty heap.</td></tr>
+    <tr><td><code>kill &lt;pid&gt;</code></td><td><a data-ref="src/process.c#process_kill"></a></td><td>The shell refuses its own pid ("the shell cannot kill itself"); <code>process_kill</code> refuses pid 0, FREE and TERMINATED slots.</td></tr>
+    <tr><td><code>prio &lt;pid&gt; &lt;n&gt;</code></td><td><a data-ref="src/process.c#process_set_priority"></a></td><td>Sets base and effective priority; may preempt.</td></tr>
+    <tr><td><code>send &lt;pid&gt; &lt;n&gt;</code></td><td><a data-ref="src/process.c#send"></a></td><td>Fails if the pid does not exist, is 0 (the null process never receives), or its 8-slot queue is full.</td></tr>
+    <tr><td><code>quantum [n]</code></td><td><a data-ref="src/scheduler.c#sched_set_quantum"></a></td><td>Without an argument, only shows the value. Non-numbers parse as 0 and are rejected.</td></tr>
+    <tr><td><code>aging [on|off]</code></td><td><a data-ref="src/scheduler.c#sched_set_aging"></a></td><td>Only <code>on</code> and <code>off</code> are accepted; anything else prints <code>usage: aging [on|off]</code> and changes nothing.</td></tr>
+    <tr><td><code>shutdown</code></td><td><a data-ref="src/io.h#outw"></a></td><td>See <a href="#shutdown">below</a>.</td></tr>
+  </tbody>
+</table>
+<p>Numbers are parsed with <code>atoi</code> from <a href="lib.html">string.c</a>. The error paths, captured from QEMU:</p>
+<pre data-lang="sh">kacchiOS&gt; kill 1
+the shell cannot kill itself
+kacchiOS&gt; kill 0
+cannot kill pid 0
+kacchiOS&gt; run hog 40
+priority must be 1-31
+kacchiOS&gt; run
+usage: run &lt;demo&gt; [prio]
+kacchiOS&gt; run nope
+unknown demo 'nope'
+kacchiOS&gt; frobnicate
+unknown command 'frobnicate' (try 'help')
+kacchiOS&gt; aging maybe
+usage: aging [on|off]</pre>
+
+<h3 id="spawn">spawn and cmd_run</h3>
+<pre data-src="src/shell.c#spawn"></pre>
+<p><a data-ref="src/shell.c#spawn"></a> wraps <a data-ref="src/process.c#process_create"></a> with the default stack size (0 means <code>DEFAULT_STACK_SIZE</code>, 8 KB) and prints the result. Because the shell (31) outranks every demo, a new process becomes READY but does not run until the shell blocks for the next key. That is why <code>created '…'</code> and the next prompt always appear before the demo's first line.</p>
+<pre data-src="src/shell.c#cmd_run"></pre>
+<p>Two demos start two processes. <code>ipc</code> creates the consumer first and passes its pid to the producer as the argument. <code>aging</code> ignores the priority argument: it always starts <code>hog-hi</code> (600 ticks of CPU, priority 20) and <code>low</code> (priority 2).</p>
+
+<h2 id="demos">The demo programs</h2>
+<p>Each demo is a small process entry function. Together they exercise every requirement of the assignment.</p>
+<table>
+  <thead><tr><th>Demo</th><th>Function</th><th>Shows</th></tr></thead>
+  <tbody>
+    <tr><td><code>run hog</code></td><td><a data-ref="src/shell.c#demo_hog"></a></td><td>preemption by the timer, round robin, CPU accounting</td></tr>
+    <tr><td><code>run counter</code></td><td><a data-ref="src/shell.c#demo_counter"></a></td><td>SLEEPING state, <code>sleep_ms</code>, timer wake-up</td></tr>
+    <tr><td><code>run ipc</code></td><td><a data-ref="src/shell.c#demo_consumer"></a>, <a data-ref="src/shell.c#demo_producer"></a></td><td>message passing, BLOCKED state, wake on send</td></tr>
+    <tr><td><code>run listener</code></td><td><a data-ref="src/shell.c#demo_listener"></a></td><td>a process blocked indefinitely; <code>send</code> and <code>kill</code> from the shell</td></tr>
+    <tr><td><code>run mem</code></td><td><a data-ref="src/shell.c#demo_mem"></a></td><td>best fit, coalescing, leak reclaimed at exit</td></tr>
+    <tr><td><code>run aging</code></td><td><a data-ref="src/shell.c#demo_low"></a> + <code>demo_hog</code></td><td>starvation without aging, fairness with it</td></tr>
+    <tr><td><code>run crash</code></td><td><a data-ref="src/shell.c#demo_crash"></a></td><td>a CPU exception kills only the faulting process</td></tr>
+  </tbody>
+</table>
+
+<h3 id="demo-hog">demo_hog</h3>
+<pre data-src="src/shell.c#demo_hog"></pre>
+<p>A CPU-bound process: it never sleeps or blocks, so only the timer can take the CPU away. Its argument is how many ticks of CPU it wants (0 means 300). It polls its own <code>cpu_ticks</code>, which <a data-ref="src/scheduler.c#sched_tick"></a> increments behind its back (the field is <code>volatile</code> for exactly this reason), and prints every 50 ticks. Started twice at the same priority, the two copies alternate in quantum-sized slices; see <a href="scheduler.html">scheduler</a> for the output and the effect of <code>quantum</code>. The final <code>cpu=300</code> line may or may not appear: the loop condition can see 300 before the print check does.</p>
+
+<h3 id="demo-counter">demo_counter</h3>
+<pre data-src="src/shell.c#demo_counter"></pre>
+<p>Prints 1 to 5 with <code>sleep_ms(500)</code> (50 ticks) in between. While it sleeps it is SLEEPING and uses no CPU; <code>sched_tick</code> counts its <code>sleep_ticks</code> down and makes it READY. When its function returns, <a data-ref="src/process.c#proc_bootstrap"></a> calls <code>process_exit</code>.</p>
+<pre data-lang="sh">kacchiOS&gt; run counter
+created 'counter' pid 2 priority 10
+kacchiOS&gt; [counter 2] 1
+[counter 2] 2
+[counter 2] 3
+[counter 2] 4
+[counter 2] 5</pre>
+
+<h3 id="demo-ipc">demo_consumer and demo_producer</h3>
+<pre data-src="src/shell.c#demo_consumer"></pre>
+<pre data-src="src/shell.c#demo_producer"></pre>
+<p>The consumer calls <a data-ref="src/process.c#receive"></a> five times and blocks whenever its queue is empty. The producer sends 1, 4, 9, 16, 25 with 200 ms pauses; if the consumer's 8-message queue were full, <code>send</code> would return <code>SYSERR</code> and the producer would retry every 10 ms. A failed <code>send</code> may also mean the consumer is gone (killed, crashed, or finished): before retrying, the producer checks it with <a data-ref="src/process.c#process_get"></a>, and if the slot is FREE or TERMINATED it prints <code>[producer N] consumer M is gone, stopping</code> and returns, instead of retrying forever. Both run at the same priority, so a <code>send</code> makes the consumer READY without preempting the producer (preemption needs a strictly higher priority): "sent" is always printed before the matching "got".</p>
+<pre data-lang="sh">kacchiOS&gt; run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS&gt; [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+[producer 3] sent 4 to pid 2
+[consumer 2] got 4 from pid 3
+...
+[producer 3] sent 25 to pid 2
+[consumer 2] got 25 from pid 3
+[consumer 2] done</pre>
+
+<h3 id="demo-listener">demo_listener</h3>
+<pre data-src="src/shell.c#demo_listener"></pre>
+<p>Blocks in <code>receive</code> forever and prints each message. It never ends by itself, so it demonstrates <code>send</code> from the shell (sender pid 1) and <code>kill</code> of a BLOCKED process, which <a data-ref="src/process.c#process_kill"></a> can terminate directly because it is not running. Note the 0 in the CPU column: it blocked before any tick was charged to it.</p>
+<pre data-lang="sh">kacchiOS&gt; run listener
+created 'listener' pid 2 priority 10
+kacchiOS&gt; ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     1457        ok      0
+1    shell           CURRENT     31    31    2           ok      0
+2    listener        BLOCKED     10    10    0           ok      0
+kacchiOS&gt; send 2 42
+sent
+kacchiOS&gt; [listener 2] message 42 from pid 1
+prio 2 5
+ok
+kacchiOS&gt; kill 2
+killed pid 2</pre>
+
+<h3 id="demo-mem">demo_mem</h3>
+<pre data-src="src/shell.c#demo_mem"></pre>
+<p>Allocates 100, 200 and 300 bytes, frees the 200-byte block <code>b</code>, then asks for 150: best fit picks <code>b</code>'s hole, the smallest free block that fits, so <code>d == b</code>. Freeing <code>a</code> and <code>d</code> leaves two free neighbors that merge into one 328-byte block. It exits without freeing <code>c</code>; the block list still shows <code>c</code> owned by pid 2, and <a data-ref="src/memory.c#kfree_all"></a>, called from <code>process_reap</code>, gives it back afterwards (a later <code>mem</code> shows 0 bytes used).</p>
+<pre data-lang="sh">kacchiOS&gt; run mem
+created 'memdemo' pid 2 priority 10
+kacchiOS&gt; [mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+[mem 2] freed b
+[mem 2] d=0x0010a098 (150) -&gt; best fit reused b's hole
+[mem 2] freed a and d (neighbours merge into one free block)
+[mem 2] exiting WITHOUT freeing c; the kernel reclaims it
+Heap  : 304 bytes used in 1 blocks, 1048200 bytes free in 2 blocks (largest 1047872)
+Stacks: 4 / 64 slots used (4 KB each)
+Heap blocks:
+  0x0010a018       328 bytes  free
+  0x0010a178       304 bytes  pid 2
+  0x0010a2c0   1047872 bytes  free</pre>
+<p>Details of the allocator are on <a href="memory.html">heap allocator</a>.</p>
+
+<h3 id="demo-low">demo_low</h3>
+<pre data-src="src/shell.c#demo_low"></pre>
+<p>Wants the CPU three times. Each round prints the current tick, then computes until one of two things happens: it has been preempted once, or it has used 20 ticks of its own CPU time. <a data-ref="src/shell.c#ticks_away"></a> measures preemption: <code>sched_get_ticks() - current-&gt;cpu_ticks</code> is the number of ticks that passed while this process was <em>not</em> running, and it changes only after another process had the CPU. It reads both counters with interrupts off, so a tick cannot land between the two reads and fake a change. The 20-tick bound ends a round when nobody else wants the CPU.</p>
+<p>Started by <code>run aging</code> at priority 2 next to a priority-20 hog, it gets each turn only through aging. With aging on it printed ticks 237, 422 and 607 while the hog was still running (each turn lasts a full 5-tick quantum, then 180 ticks of aging); with aging off it printed 1561, 1581 and 1601, only after the hog was done, 20 ticks apart. The arithmetic is explained on <a href="scheduler.html">scheduler</a>.</p>
+<pre data-src="src/shell.c#ticks_away"></pre>
+
+<h3 id="demo-crash">demo_crash</h3>
+<pre data-src="src/shell.c#demo_crash"></pre>
+<p>Divides 1 by 0 with <code>divl</code>. The division is written in inline assembly because GCC would otherwise treat a C division by a constant zero as undefined behavior and could remove it. The dividend lives in a variable bound to <code>eax</code> with the <code>"+a"</code> constraint (read and written), because <code>divl</code> overwrites <code>eax</code> and the compiler must know that; <code>edx</code>, zeroed and overwritten too, is listed as clobbered. The CPU raises exception 0; <a data-ref="src/interrupt.c#exception_handler"></a> prints the fault, marks the process TERMINATED and switches away without ever returning to the faulting instruction, so "unreachable" is never printed and the shell carries on.</p>
+<pre data-lang="sh">kacchiOS&gt; run crash
+created 'crash' pid 2 priority 10
+kacchiOS&gt; [crash 2] dividing by zero...
+
+[CPU] exception 0 (Divide by zero) in process 2 'crash' at eip=0x00102922
+[CPU] terminating process 2</pre>
+
+<h2 id="shutdown">shutdown</h2>
+<p><code>shutdown</code> prints <code>bye</code> and writes <code>0x2000</code> to I/O port <code>0x604</code> with <a data-ref="src/io.h#outw"></a>. On QEMU's default PC machine, that port is the ACPI power-management control register, and this value asks for power-off: QEMU exits a moment later. There is no ACPI driver here; the port and value are simply what QEMU expects. Then the shell executes <code>cli; hlt</code> in an endless loop: with interrupts off, nothing can wake the CPU, so the system stops cleanly whether or not the power-off worked (on real hardware or another emulator the write usually does nothing, and the machine just halts). The command never returns.</p>
+<pre data-lang="sh">kacchiOS&gt; shutdown
+bye</pre>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="boot.html">boot</a> and <a href="boot-sequence.html">Life of a boot</a>: what happens before and during <code>kmain</code>.</li>
+  <li><a href="shell-commands.html">shell commands</a>: a quick reference.</li>
+  <li><a href="scheduler.html">scheduler</a>: round robin, quantum and aging, with the demo outputs.</li>
+  <li><a href="process.html">process manager</a> and <a href="ipc.html">message passing</a>.</li>
+  <li><a href="serial.html">serial console</a>: <code>console_getc</code> and the IRQ 4 input buffer.</li>
+  <li><a href="testing.html">Testing</a>: the QEMU test types these same commands.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

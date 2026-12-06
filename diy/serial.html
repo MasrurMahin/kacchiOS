@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>src/serial.c — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/serial.c</h1>
+<p class="tagline">The COM1 serial port driver: polled output, interrupt-driven input that blocks the reader instead of spinning, and <code>kprintf</code>.</p>
+<p class="hatnote">How the IRQ4 interrupt reaches this file is on <a href="interrupts.html">interrupt.c and isr.S</a>. Port I/O itself (<code>outb</code>, <code>inb</code>) is covered at the end of this page and on <a href="lib.html">string.c, io.h, types.h</a>.</p>
+
+<aside class="infobox" data-file="src/serial.c" data-title="serial.c" data-context="The kernel's only console: every message and every key typed goes through it">
+  <span data-row="Header"><a data-ref="src/serial.h"></a></span>
+  <span data-row="Device">16550 UART, COM1, ports <code>0x3F8</code>–<code>0x3FF</code></span>
+  <span data-row="Line">38400 baud, 8N1</span>
+  <span data-row="Input IRQ">IRQ4 (vector 36)</span>
+  <span data-row="Input buffer">128-byte ring, <code>RX_BUF_SIZE</code></span>
+  <span data-row="Tests">every check in <a data-ref="tests/qemu_test.py"></a> reads its output and types through it</span>
+</aside>
+
+<p class="lead">kacchiOS has no screen driver and no keyboard driver. Its console is the PC's first serial port, <b>COM1</b>. QEMU's <code>-serial stdio</code> connects that emulated port to your terminal: bytes the kernel writes appear in the terminal, and keys you type arrive at the port. This file has three parts: setting up and writing to the port, reading from it with interrupts so that a waiting process does not burn the CPU, and <a data-ref="src/serial.c#kprintf"></a>, the kernel's <code>printf</code>.</p>
+
+<h2>Background: the 16550 UART</h2>
+<p>A <b>UART</b> (universal asynchronous receiver-transmitter) turns bytes into a serial bit stream and back. The PC's COM1 is a National Semiconductor 16550 (or a compatible), reached through eight I/O ports starting at <a data-ref="src/serial.c#COM1"></a> = <code>0x3F8</code>. The registers this file uses:</p>
+<table>
+<thead><tr><th>Port</th><th>Register</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td><code>COM1+0</code></td><td>THR (write) / RBR (read); divisor low byte when DLAB = 1</td><td>send a byte; receive a byte</td></tr>
+<tr><td><code>COM1+1</code></td><td>IER, interrupt enable; divisor high byte when DLAB = 1</td><td>bit 0: interrupt when data is received</td></tr>
+<tr><td><code>COM1+2</code></td><td>FCR, FIFO control (write)</td><td>enable and clear the 16-byte FIFOs</td></tr>
+<tr><td><code>COM1+3</code></td><td>LCR, line control</td><td>data bits, parity, stop bits; bit 7 is DLAB</td></tr>
+<tr><td><code>COM1+4</code></td><td>MCR, modem control</td><td>DTR, RTS, and OUT2, which gates the IRQ line</td></tr>
+<tr><td><code>COM1+5</code></td><td>LSR, line status</td><td>bit 0: data ready; bit 5: transmitter can take a byte</td></tr>
+</tbody>
+</table>
+<p>The comment block at the top of the file (<a data-ref="src/serial.c#~Your Keyboard"></a>) draws the path a key takes: keyboard → terminal → QEMU → emulated COM1 → kernel.</p>
+
+<h2>Initialization</h2>
+<pre data-src="src/serial.c#serial_init"></pre>
+<ol>
+<li><code>IER = 0</code>: no UART interrupts while it is being configured.</li>
+<li><code>LCR = 0x80</code>: set <b>DLAB</b> (divisor latch access bit). Ports <code>+0</code> and <code>+1</code> now address the baud rate divisor instead of the data and interrupt registers.</li>
+<li>Divisor = 3 (low byte 3, high byte 0). The UART's base rate is 115200 baud, so this gives 115200 / 3 = <b>38400 baud</b>.</li>
+<li><code>LCR = 0x03</code>: 8 data bits, no parity, 1 stop bit ("8N1"). Bit 7 is now 0, so DLAB is cleared again.</li>
+<li><code>FCR = 0xC7</code>: enable the FIFOs (bit 0), clear the receive (bit 1) and transmit (bit 2) FIFOs, and set the receive interrupt threshold to 14 bytes (bits 7–6 = 11).</li>
+<li><code>MCR = 0x0B</code>: DTR (bit 0), RTS (bit 1) and <b>OUT2</b> (bit 3). On PC hardware OUT2 connects the UART's interrupt output to the PIC; without it IRQ4 would never fire even when IER asks for interrupts.</li>
+</ol>
+<p><a data-ref="src/kernel.c#kmain"></a> calls this first, before anything else, so every later start-up step can print.</p>
+<div class="callout"><b>Forgetting OUT2 is a classic bug</b><p>Everything else can be right (IER bit 0 set, IRQ4 unmasked in the PIC, the IDT entry present) and no receive interrupt ever arrives, because the UART's interrupt output is disconnected from the PIC while OUT2 is 0. That is why the comment on this line says "OUT2 lets the UART raise IRQ4".</p></div>
+
+<h2>Output: polling</h2>
+<pre data-src="src/serial.c#serial_putc"></pre>
+<p><a data-ref="src/serial.c#is_transmit_empty"></a> reads LSR bit 5 (THRE, "transmitter holding register empty"). <a data-ref="src/serial.c#serial_putc"></a> waits in a loop until the UART can take a byte, then writes it to THR. Waiting in a loop for a device is called <b>polling</b> or busy-waiting. For output that is acceptable: the wait per character is short, and an interrupt-driven transmit path would need a second buffer and more code for little gain.</p>
+<p>A <code>'\n'</code> is sent as <code>"\r\n"</code>. A terminal moves down a line on line feed (<code>\n</code>) but returns to the left margin only on carriage return (<code>\r</code>); without it every line would start where the previous one ended. <a data-ref="src/serial.c#serial_puts"></a> calls <code>serial_putc</code> for each character of a string.</p>
+
+<h2>Input, version 1: polling</h2>
+<pre data-src="src/serial.c#serial_getc"></pre>
+<p><a data-ref="src/serial.c#serial_received"></a> reads LSR bit 0 (DR, "data ready"). <a data-ref="src/serial.c#serial_getc"></a> spins until it is set, then reads the byte from RBR. This was the original kernel's input routine. Its header comment says it is for use "before scheduling starts"; in the current code nothing calls it.</p>
+<p>Polling input does not work once there are processes. A process spinning in <code>serial_getc</code> uses its whole time slice doing nothing, and the shell, which waits for input almost all the time, has the highest priority (31): it would starve every other process. Hence version 2.</p>
+
+<h2>Input, version 2: interrupts and a ring buffer</h2>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 220" role="img" aria-label="Interrupt-driven input: UART, IRQ4, serial_irq, ring buffer, console_getc, shell">
+  <defs><marker id="ser-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="box ext" x="10" y="30" width="130" height="60" rx="8"/><text class="title" x="22" y="56">COM1 UART</text><text class="small" x="22" y="76">byte arrives</text>
+  <rect class="box" x="190" y="30" width="170" height="60" rx="8"/><text class="title" x="202" y="56">serial_irq</text><text class="small" x="202" y="76">IRQ4, interrupts off</text>
+  <rect class="box ctx" x="410" y="30" width="200" height="60" rx="8"/><text class="title" x="422" y="56">rx_buf[128]</text><text class="small" x="422" y="76">rx_head writes, rx_tail reads</text>
+  <rect class="box" x="660" y="30" width="190" height="60" rx="8"/><text class="title" x="672" y="56">console_getc</text><text class="small" x="672" y="76">called by the shell</text>
+  <rect class="box" x="410" y="140" width="200" height="60" rx="8"/><text class="title" x="422" y="166">rx_waiter</text><text class="small" x="422" y="186">BLOCKED → READY</text>
+  <path class="wire" d="M140,60 L188,60" marker-end="url(#ser-ah)"/><text class="mono" x="146" y="52">IRQ4</text>
+  <path class="wire" d="M360,60 L408,60" marker-end="url(#ser-ah)"/><text class="mono" x="364" y="52">store</text>
+  <path class="wire" d="M610,60 L658,60" marker-end="url(#ser-ah)"/><text class="mono" x="614" y="52">take</text>
+  <path class="wire dash" d="M755,90 L612,165" marker-end="url(#ser-ah)"/><text class="small" x="700" y="140">empty: block, record self</text>
+  <path class="wire" d="M275,90 L408,170" marker-end="url(#ser-ah)"/><text class="small" x="250" y="150">wake the waiter</text>
+</svg>
+</div>
+<figcaption>The interrupt handler is the producer and <code>console_getc</code> the consumer of one ring buffer. A reader that finds it empty blocks and leaves its name in <code>rx_waiter</code>; the next IRQ4 wakes it.</figcaption>
+</figure>
+
+<h3>Turning the interrupt on</h3>
+<pre data-src="src/serial.c#serial_enable_rx_irq"></pre>
+<p><a data-ref="src/kernel.c#kmain"></a> calls this after the process table and scheduler exist, because the handler touches both. From then on the UART raises IRQ4 when received data is waiting, and the PIC (which leaves IRQ4 unmasked, see <a href="interrupts.html">interrupts</a>) delivers it as vector 36. With the 14-byte FIFO threshold set in <code>serial_init</code>, a single typed key does not reach the threshold; the 16550 raises the same interrupt after a short <i>character timeout</i> (about four character times with no new data) instead.</p>
+
+<h3>The ring buffer</h3>
+<p><a data-ref="src/serial.c#rx_buf"></a> is a 128-byte <b>circular buffer</b> with two indexes. <a data-ref="src/serial.c#rx_head"></a> is where the interrupt handler writes next, <a data-ref="src/serial.c#rx_tail"></a> where the reader reads next. Both wrap around with <code>% RX_BUF_SIZE</code>.</p>
+<ul>
+<li><b>Empty</b> when <code>rx_head == rx_tail</code>.</li>
+<li><b>Full</b> when advancing <code>rx_head</code> would make it equal <code>rx_tail</code>. One slot is always left unused so that "full" and "empty" look different; the buffer holds at most 127 bytes.</li>
+</ul>
+<p>Only the interrupt handler moves <code>rx_head</code>, and only <code>console_getc</code> moves <code>rx_tail</code>.</p>
+
+<h3>The interrupt handler</h3>
+<pre data-src="src/serial.c#serial_irq"></pre>
+<p><a data-ref="src/interrupt.c#irq_handler"></a> calls <a data-ref="src/serial.c#serial_irq"></a> for IRQ4, with interrupts disabled. It:</p>
+<ol>
+<li>reads bytes while the UART says data is ready, so a burst of typing (a pasted line, or the test script) is drained in one interrupt. Reading the FIFO empty also clears the UART's interrupt condition;</li>
+<li>stores each byte unless the buffer is full, in which case the byte is <b>dropped</b>. There is nowhere else to put it, and an interrupt handler must not wait;</li>
+<li>wakes the waiting reader: if <a data-ref="src/serial.c#rx_waiter"></a> is set and still <code>BLOCKED</code>, it becomes <code>READY</code> through <a data-ref="src/process.c#process_set_state"></a>. The state check matters because the waiter might have been killed (<code>TERMINATED</code>) in the meantime, and <code>TERMINATED → READY</code> is not a legal transition;</li>
+<li>clears <code>rx_waiter</code>.</li>
+</ol>
+<p><code>serial_irq</code> does not switch processes itself. Back in <code>irq_handler</code>, after the EOI, <a data-ref="src/scheduler.c#sched_check_preempt"></a> sees that the shell (priority 31) is <code>READY</code> and outranks whatever is running, and switches to it before the interrupt even returns. That is why the shell answers instantly even while CPU-bound demos run.</p>
+
+<h3>The blocking read</h3>
+<pre data-src="src/serial.c#console_getc"></pre>
+<p><a data-ref="src/serial.c#console_getc"></a> disables interrupts with <a data-ref="src/interrupt.h#irq_save"></a> so the check "is the buffer empty?" and the decision to sleep cannot be split by an IRQ4. Without that, a byte could arrive between the check and the block; the handler would find no waiter to wake, and the reader would sleep with a key already in the buffer (a <b>lost wake-up</b>).</p>
+<p>While the buffer is empty, the caller records itself in <code>rx_waiter</code>, moves itself to <code>BLOCKED</code>, and calls <a data-ref="src/scheduler.c#resched"></a>, which switches to another process. A <code>BLOCKED</code> process is never picked, so it uses no CPU at all. When <code>serial_irq</code> makes it <code>READY</code> and the scheduler picks it, <code>resched</code> returns here, still with interrupts off, and the loop checks the buffer again.</p>
+<div class="callout why"><b>Why <code>while</code> and not <code>if</code></b><p>Waking up means "something may have changed", not "a byte is guaranteed". If the reader were woken with nothing to read, an <code>if</code> would read a stale slot. The loop makes a wake-up without data harmless: the process just blocks again. This pattern (re-check the condition after every wake-up) is the standard way to use condition variables, for the same reason.</p></div>
+<p>Once a byte is there, it is taken from <code>rx_tail</code>, the index advances, and <a data-ref="src/interrupt.h#irq_restore"></a> puts interrupts back as they were.</p>
+<div class="callout warn"><b>One reader at a time</b><p><code>rx_waiter</code> holds a single process. If two processes blocked in <code>console_getc</code>, the second would overwrite the first, and only the second would be woken. Only the shell's <code>read_line</code> (<a data-ref="src/shell.c#~console_getc()"></a>) calls it, so this does not happen in kacchiOS.</p></div>
+<div class="callout tip"><b>Seeing it work</b><p>Type <code>ps</code> while nothing else runs: the shell shows only a handful of CPU ticks after many seconds of uptime, and the null process has the rest. Most of the time the shell is <code>BLOCKED</code> in <code>console_getc</code> and the CPU is halted in the null process.</p></div>
+
+<h2><code>kprintf</code></h2>
+<p>The kernel has no C library, so it carries its own small <code>printf</code>. <a data-ref="src/serial.h#kprintf"></a> lists what it supports: the conversions <code>%d %u %x %s %c %p %%</code>, an optional <code>-</code> flag, an optional <code>0</code> flag and a decimal width.</p>
+<pre data-src="src/serial.c#kprintf"></pre>
+<h3>Variable arguments without <code>stdarg.h</code></h3>
+<p>The kernel is compiled with <code>-nostdinc</code> (<a data-ref="src/Makefile#~CFLAGS"></a>), so it cannot include <code>&lt;stdarg.h&gt;</code>. <a data-ref="src/serial.c#va_list"></a>, <a data-ref="src/serial.c#va_start"></a>, <a data-ref="src/serial.c#va_arg"></a> and <a data-ref="src/serial.c#va_end"></a> are defined directly on GCC's built-ins, which is all <code>stdarg.h</code> does anyway.</p>
+
+<h3>Parsing a conversion</h3>
+<p>Ordinary characters are sent as they are. After a <code>%</code>, the loop reads, in this fixed order, an optional <code>-</code> (left-align), an optional <code>0</code> (pad with zeros instead of spaces) and a width, then the conversion letter:</p>
+<table>
+<thead><tr><th>Conversion</th><th>Argument</th><th>Output</th><th>Width / flags</th></tr></thead>
+<tbody>
+<tr><td><code>%d</code></td><td><code>int</code></td><td>signed decimal</td><td>yes</td></tr>
+<tr><td><code>%u</code></td><td><code>uint32_t</code></td><td>unsigned decimal</td><td>yes</td></tr>
+<tr><td><code>%x</code></td><td><code>uint32_t</code></td><td>lowercase hexadecimal, no prefix</td><td>yes</td></tr>
+<tr><td><code>%p</code></td><td>pointer</td><td><code>0x</code> + exactly 8 hex digits</td><td>ignored (always 8, zero-padded)</td></tr>
+<tr><td><code>%s</code></td><td><code>const char*</code></td><td>the string; <code>(null)</code> for a NULL pointer</td><td>width and <code>-</code>; always pads with spaces</td></tr>
+<tr><td><code>%c</code></td><td><code>int</code></td><td>one character</td><td>ignored</td></tr>
+<tr><td><code>%%</code></td><td>none</td><td><code>%</code></td><td></td></tr>
+<tr><td>anything else</td><td>none</td><td><code>%</code> and the character, unchanged</td><td></td></tr>
+<tr><td><code>%</code> at the end</td><td>none</td><td>nothing; <code>fmt--</code> stops the loop at the terminator</td><td></td></tr>
+</tbody>
+</table>
+<p>The process table printer is a good example of widths in use: <code>"%-4d %-15s %-11s …"</code> in <a data-ref="src/process.c#process_print_table"></a> produces the aligned columns of <code>ps</code>. <a data-ref="src/serial.c#put_padded"></a> does the padding: spaces or zeros before the text, or spaces after it when left-aligned.</p>
+
+<h3>Numbers: <code>utoa</code> and the <code>INT_MIN</code> trick</h3>
+<pre data-src="src/serial.c#utoa"></pre>
+<p><a data-ref="src/serial.c#utoa"></a> produces digits from the least significant end (<code>value % base</code>, then <code>value /= base</code>) into <code>tmp</code>, appends a <code>-</code> if asked, then copies them out in reverse. The <code>do … while</code> makes 0 print as <code>"0"</code> instead of an empty string. 32 bits need at most 10 decimal digits plus a sign, so <code>tmp[12]</code> and <code>num[16]</code> are large enough.</p>
+<p>For <code>%d</code>, <code>kprintf</code> must turn a negative <code>int</code> into its magnitude. The obvious <code>-v</code> is wrong for the most negative value, <code>INT_MIN</code> = −2147483648: its negation, 2147483648, does not fit in an <code>int</code>, and signed overflow is undefined behavior in C. The code computes <code>(uint32_t)(-(v + 1)) + 1</code> instead. <code>v + 1</code> cannot overflow for a negative <code>v</code>, its negation is at most 2147483647, and the final <code>+ 1</code> happens in unsigned arithmetic, where 2147483648 fits.</p>
+<h3>Zero padding and negative numbers</h3>
+<p>Padding is added in front of the finished string. For a negative number padded with zeros, that would put the zeros before the sign (<code>000-5</code>). So <code>%d</code> has a special case: when <code>v &lt; 0</code> and the pad character is <code>'0'</code>, it prints the <code>-</code> first, converts the magnitude without a sign, and pads it to one less than the width. <code>%05d</code> with −5 then prints <code>-0005</code>, like the C library. With space padding the sign stays attached to the digits: <code>%5d</code> gives <code>   -5</code>.</p>
+
+<h3>Interrupts off for the whole call</h3>
+<p><code>kprintf</code> wraps everything in <a data-ref="src/interrupt.h#irq_save"></a> and <a data-ref="src/interrupt.h#irq_restore"></a>. Without that, a timer tick in the middle of a line could switch to another process that also prints, and the two lines would come out interleaved character by character. With interrupts off, one call prints as one uninterrupted piece. Because <code>irq_restore</code> only turns interrupts back on if they were on before, <code>kprintf</code> is also safe to call from inside interrupt handlers, as <a data-ref="src/interrupt.c#exception_handler"></a> does.</p>
+<div class="callout warn"><b>The cost: interrupts wait while a line prints</b><p>Output is polled, so a long <code>kprintf</code> keeps interrupts off until the last character is in the UART. On real hardware at 38400 baud each character takes about 0.26 ms, so an 80-character line takes about 21 ms, two timer ticks. The PIC remembers only one pending IRQ0, so ticks that fall into such a window are merged into one, and the tick count runs slow. QEMU's emulated UART accepts bytes much faster, so this is rarely visible there. <code>serial_puts</code> (used for the shell's prompt and echo) does not disable interrupts.</p></div>
+
+<h2>io.h: talking to ports</h2>
+<p>x86 devices like the UART, PIC and PIT live in a separate 64 K <b>I/O port</b> address space, reached only with the <code>in</code> and <code>out</code> instructions. C has no way to express those, so <a data-ref="src/io.h"></a> wraps them in inline assembly:</p>
+<pre data-src="src/io.h"></pre>
+<ul>
+<li>The constraint <code>"a"(val)</code> puts the value in <code>AL</code>/<code>AX</code>, the only register these instructions accept for data. <code>"Nd"</code> lets the port be an 8-bit immediate (<code>N</code>, ports 0–255) or the <code>DX</code> register (<code>d</code>), the two forms the instruction allows. COM1's ports are above 255, so they go through <code>DX</code>.</li>
+<li><code>volatile</code> stops the compiler from deleting or merging these instructions: two reads of LSR in a row are two real device reads, and their results can differ.</li>
+<li><a data-ref="src/io.h#outw"></a> writes 16 bits. The shell's <code>shutdown</code> command uses it on QEMU's ACPI power-off port (<a data-ref="src/shell.c#~outw(0x604"></a>).</li>
+<li><a data-ref="src/io.h#io_wait"></a> writes to the unused port <code>0x80</code>, which takes roughly a microsecond on real hardware. <a data-ref="src/interrupt.c#pic_remap"></a> uses it between PIC commands.</li>
+</ul>
+
+<h2>Full source</h2>
+<pre data-src="src/serial.c" data-caption="src/serial.c"></pre>
+
+<h2>See also</h2>
+<ul>
+<li><a href="interrupts.html">src/interrupt.c and src/isr.S</a>: how IRQ4 gets to <code>serial_irq</code>.</li>
+<li><a href="process.html">Process manager</a>: the <code>BLOCKED</code> state and its legal transitions.</li>
+<li><a href="scheduler.html">Scheduler</a>: why a woken shell runs immediately.</li>
+<li><a href="ipc.html">IPC</a>: <code>receive</code> blocks and wakes the same way <code>console_getc</code> does.</li>
+<li><a href="kernel-shell.html">kernel.c and shell.c</a>: <code>read_line</code>, the only caller of <code>console_getc</code>.</li>
+<li><a href="lib.html">string.c, io.h, types.h</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

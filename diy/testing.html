@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Testing</h1>
+<p class="tagline">An allocator self-test inside the kernel, and an end-to-end test that boots the kernel in QEMU and types at its shell.</p>
+
+<aside class="infobox" data-file="tests/qemu_test.py" data-title="qemu_test.py" data-context="Run by make test">
+  <span data-row="Needs">python3 (standard library only), qemu-system-i386</span>
+  <span data-row="Checks">14 expected lines + 2 extra checks</span>
+  <span data-row="Runtime">about 21 s</span>
+</aside>
+
+<p class="lead">A kernel has no test runner underneath it, so kacchiOS tests itself in two layers. <a data-ref="src/memory.c#mem_selftest"></a> runs inside the kernel at every boot and exercises the allocator directly. <a data-ref="tests/qemu_test.py"></a> runs on the host: it boots the real kernel in QEMU, types shell commands into the serial port, and checks what comes back. Together they cover the memory manager, the process manager, the scheduler and the shell, through the same code paths a user would hit.</p>
+
+<h2>Layer 1: the allocator self-test</h2>
+<pre data-src="src/memory.c#mem_selftest"></pre>
+<p><a data-ref="src/kernel.c#kmain"></a> calls it right after <a data-ref="src/memory.c#memory_init"></a>, before any process exists. Each <code>CHECK</code> prints <code>[mem] selftest FAIL: …</code> and counts a failure when its condition is false; the function prints a summary line and returns the number of failures. <code>kmain</code> ignores the return value, so a failure does not stop the boot; it shows up in the output, and the QEMU test catches it.</p>
+
+<h3>What each check proves</h3>
+<table>
+<thead><tr><th>#</th><th>Check</th><th>What it proves</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>a &amp;&amp; b &amp;&amp; c</code></td><td><a data-ref="src/memory.c#kmalloc"></a> can serve 100, 200 and 300 bytes from a fresh heap.</td></tr>
+<tr><td>2</td><td><code>a % HEAP_ALIGN == 0</code></td><td>Results are 8-byte aligned: the 24-byte <a data-ref="src/memory.c#block_t"></a> header and sizes rounded up to <a data-ref="src/memory.h#HEAP_ALIGN"></a> keep payloads aligned.</td></tr>
+<tr><td>3</td><td><code>b &gt; a &amp;&amp; c &gt; b</code></td><td>Splitting the big free block hands out memory in address order.</td></tr>
+<tr><td>4</td><td><code>d == b</code></td><td><b>Best fit.</b> After <code>kfree(b)</code> there are two free blocks: <code>b</code>'s 200-byte hole and the rest of the heap. A 150-byte request must take the smaller one that fits. First fit would also pick it here (it comes first); the point is that the huge tail is <em>not</em> chosen.</td></tr>
+<tr><td>5</td><td><code>free_blocks == 1 &amp;&amp; used_blocks == 0</code></td><td><b>Coalescing.</b> Freeing <code>a</code>, <code>d</code> and <code>c</code> in that order exercises merging: freeing <code>d</code> joins it with the 24-byte remainder after it and with <code>a</code> before it, and freeing <code>c</code> joins it with both of its neighbors too. If any merge were missed, more than one free block would remain.</td></tr>
+<tr><td>6</td><td><code>largest_free == s0.largest_free</code></td><td>No bytes were lost: after all the splits and merges, the single free block is exactly as big as at the start.</td></tr>
+<tr><td>7</td><td><code>kmalloc(0) == NULL</code></td><td>A zero-byte request is refused.</td></tr>
+<tr><td>8</td><td><code>kmalloc(HEAP_SIZE) == NULL</code></td><td>A request that cannot fit (the heap minus its first header is smaller than <a data-ref="src/memory.h#HEAP_SIZE"></a>) fails cleanly instead of corrupting memory.</td></tr>
+<tr><td>9</td><td><code>s1 &amp;&amp; s2 &amp;&amp; s1 != s2</code></td><td><a data-ref="src/memory.c#stack_alloc"></a> gives out a 1-slot and a 2-slot stack at different addresses.</td></tr>
+<tr><td>10</td><td><code>stack_free(s1) == OK &amp;&amp; stack_free(s2) == OK</code></td><td><a data-ref="src/memory.c#stack_free"></a> accepts the start of each stack.</td></tr>
+<tr><td>11</td><td><code>stack_free(s1) == SYSERR</code></td><td>A double free of a stack is detected (its slot is already 0 in <code>slot_run</code>).</td></tr>
+<tr><td>12</td><td><code>stack_slots_used == s0.stack_slots_used</code></td><td>Freeing returns every slot; no stack memory leaks.</td></tr>
+</tbody>
+</table>
+<p>Each <code>CHECK</code> uses <code>do { … } while (0)</code> so the macro behaves as one statement, and the macro is <code>#undef</code>ined at the end so it does not leak into the rest of the file.</p>
+
+<h3 id="memtest">Running it again: <code>memtest</code></h3>
+<pre data-src="src/shell.c#L195-L200" data-caption="The <code>memtest</code> branch of <code>execute</code>."></pre>
+<p>The shell's <code>memtest</code> command reruns the self-test at any time, but only when <a data-ref="src/memory.c#mem_get_stats"></a> reports zero used heap blocks. Otherwise it prints <code>memtest needs an empty heap (N blocks in use)</code>.</p>
+<div class="callout why"><b>Why it needs an empty heap</b><p>The comment above the function says it: "Must run while the heap is untouched." Check 5 demands exactly one free block and no used ones, which is false whenever any other block is allocated. Check 4 also assumes that <code>b</code>'s hole is the smallest free block of at least 152 bytes; a leftover hole elsewhere could win the best-fit search. With a used block present the test would report failures that are not bugs, so the shell refuses instead. Stacks need no such restriction: check 12 compares against the slot count measured at the start, so the shell's own stack does not disturb it.</p></div>
+<p>In practice the heap is usually empty: processes get their stacks from the slot pool, not the heap, and the only heap user is the <code>mem</code> demo, whose blocks are reclaimed by <a data-ref="src/memory.c#kfree_all"></a> when the reaper recycles it.</p>
+<pre data-lang="sh">
+kacchiOS> memtest
+[mem] selftest passed (0 failures)
+</pre>
+
+<h2>Layer 2: the QEMU end-to-end test</h2>
+<pre data-lang="sh">
+make -C src test                             # builds kernel.elf first if needed
+python3 tests/qemu_test.py src/kernel.elf    # the same, from the repository root
+</pre>
+<pre data-src="tests/qemu_test.py"></pre>
+
+<h3>How it drives QEMU</h3>
+<ol>
+  <li><b>Start QEMU</b> with the same flags as <a data-ref="src/Makefile#run"></a> plus <code>-no-reboot</code>, so a triple fault ends the run instead of rebooting forever. stdin and stdout are pipes; stderr is merged into stdout so QEMU's own errors land in the captured text.</li>
+  <li><b>Capture output in the background.</b> A daemon thread reads stdout one byte at a time into <code>chunks</code>. Reading byte by byte means the main thread can see the prompt as soon as it is printed, without waiting for a buffer to fill.</li>
+  <li><b>Wait for the prompt.</b> It polls every 100 ms for <code>kacchiOS&gt; </code> and gives up after 20 s with <code>FAIL: no shell prompt within 20 s</code>. Typing earlier would be useless: <a data-ref="src/serial.c#serial_init"></a> clears the UART's receive FIFO, and no process reads input until the shell runs.</li>
+  <li><b>Type each step.</b> For each <code>(command, wait)</code> in <a data-ref="tests/qemu_test.py#STEPS"></a> it writes the command and a carriage return one character at a time, 10 ms apart, then sleeps <code>wait</code> seconds so the demo can run. <code>\r</code> is what a terminal sends for Enter, and what <a data-ref="src/shell.c#read_line"></a> treats as end of line. It types the way a person would, one key at a time, rather than pushing the whole line into the emulated UART at once.</li>
+  <li><b>Collect the result.</b> The last step is <code>shutdown</code>, which makes QEMU exit. The script waits up to 5 s for that, kills QEMU otherwise, and decodes the output with <code>\r</code> removed (the kernel's <a data-ref="src/serial.c#serial_putc"></a> sends <code>\r\n</code> for every newline).</li>
+  <li><b>Compare.</b> Every string in <a data-ref="tests/qemu_test.py#EXPECT"></a> must occur somewhere in the output; then two extra checks run.</li>
+</ol>
+
+<h3>The steps and what they expect</h3>
+<table>
+<thead><tr><th>Step</th><th>Wait</th><th>Expected line</th><th>Feature</th></tr></thead>
+<tbody>
+<tr><td>(boot)</td><td></td><td><code>[mem] selftest passed (0 failures)</code></td><td>Layer 1 passed at boot</td></tr>
+<tr><td><code>ps</code></td><td>0.5 s</td><td><code>1    shell           CURRENT</code></td><td>Process table; the shell is pid 1 and running</td></tr>
+<tr><td><code>run counter</code></td><td>3.0 s</td><td><code>[counter 2] 5</code></td><td><a data-ref="src/scheduler.c#sleep_ms"></a>: five rounds 500 ms apart finish</td></tr>
+<tr><td><code>run ipc</code></td><td>2.5 s</td><td><code>[consumer 2] got 25 from pid 3</code></td><td><a data-ref="src/process.c#send"></a> and <a data-ref="src/process.c#receive"></a>: the fifth message (5²) arrives</td></tr>
+<tr><td><code>run mem</code></td><td>0.8 s</td><td><code>best fit reused b's hole</code></td><td>Best fit, seen from a process</td></tr>
+<tr><td><code>mem</code></td><td>0.5 s</td><td><code>Heap  : 0 bytes used in 0 blocks</code></td><td>The block the demo leaked was reclaimed when it exited</td></tr>
+<tr><td><code>run crash</code></td><td>0.8 s</td><td><code>[CPU] exception 0 (Divide by zero) in process 2 'crash'</code><br><code>[CPU] terminating process 2</code></td><td><a data-ref="src/interrupt.c#exception_handler"></a> kills only the faulting process</td></tr>
+<tr><td><code>aging on</code></td><td>0.3 s</td><td></td><td>Makes sure aging is on (it already is at boot)</td></tr>
+<tr><td><code>run aging</code></td><td>7.0 s</td><td><code>(round 1)</code><br><code>[hog-hi 2] done</code></td><td>Aging: priority 2 <code>low</code> runs while a priority 20 hog needs 600 ticks</td></tr>
+<tr><td><code>run listener</code></td><td>0.5 s</td><td></td><td>A process that blocks in <code>receive</code></td></tr>
+<tr><td><code>send 2 42</code></td><td>0.5 s</td><td><code>[listener 2] message 42 from pid 1</code></td><td>The shell sends; the blocked receiver wakes</td></tr>
+<tr><td><code>kill 2</code></td><td>0.5 s</td><td><code>killed pid 2</code></td><td><a data-ref="src/process.c#process_kill"></a> of a blocked process</td></tr>
+<tr><td><code>quantum 3</code></td><td>0.3 s</td><td><code>quantum = 3 ticks (30 ms)</code></td><td><a data-ref="src/scheduler.c#sched_set_quantum"></a></td></tr>
+<tr><td><code>memtest</code></td><td>0.5 s</td><td>(same text as at boot)</td><td>Layer 1 again, after all the demos</td></tr>
+<tr><td><code>ps</code></td><td>0.5 s</td><td></td><td>Table after the run</td></tr>
+<tr><td><code>stats</code></td><td>0.3 s</td><td></td><td>Uptime and context switch counts</td></tr>
+<tr><td><code>shutdown</code></td><td>0.5 s</td><td><code>bye</code></td><td>The shell reached the last command</td></tr>
+</tbody>
+</table>
+<div class="callout warn"><b>The test relies on pid reuse and on timing</b><p>Almost every demo shows up as pid 2. That holds because <a data-ref="src/process.c#process_create"></a> calls <a data-ref="src/process.c#process_reap"></a> first and then takes the lowest free slot, and each earlier demo has finished within its wait. If a demo were still running when the next command came (say the hog took longer than 7 s on a slow host), pids would shift, <code>send 2 42</code> and <code>kill 2</code> would hit the wrong process, and the test would fail. Lengthen the waits before suspecting the kernel.</p></div>
+
+<h3>The two extra checks</h3>
+<pre data-src="tests/qemu_test.py#L67-L70"></pre>
+<dl class="defs">
+  <dt>Ordering check for aging</dt>
+  <dd>Finding both <code>(round 1)</code> and <code>[hog-hi 2] done</code> is not enough: without aging, <code>low</code> would still run eventually, after the hog finished. So the script also requires the first <code>(round 1)</code> to come <em>before</em> <code>[hog-hi 2] done</code>. Only aging can give a priority-2 process the CPU while a priority-20 process is still busy. If the order is wrong it reports <code>aging: 'low' ran only after the hog finished</code>.</dd>
+  <dt>The "unreachable" check</dt>
+  <dd><a data-ref="src/shell.c#demo_crash"></a> prints <code>[crash 2] unreachable</code> after its division by zero. That line must never appear: <a data-ref="src/interrupt.c#exception_handler"></a> marks the process <code>TERMINATED</code> and calls <a data-ref="src/scheduler.c#resched"></a>, so it never returns to the faulting instruction. If it did return, the CPU would re-execute <code>divl</code> and fault again, or the process would continue; either way the check reports <code>crash demo continued after the exception</code>.</dd>
+</dl>
+
+<h3>Exit codes and output</h3>
+<table>
+<thead><tr><th>Outcome</th><th>Prints</th><th>Exit code</th></tr></thead>
+<tbody>
+<tr><td>Everything found</td><td><code>PASS: 14 checks</code></td><td>0</td></tr>
+<tr><td>Something missing</td><td>The whole serial output, then <code>FAIL, missing:</code> and one line per missing item</td><td>1</td></tr>
+<tr><td>No prompt within 20 s</td><td><code>FAIL: no shell prompt within 20 s</code> (to stderr, via <code>sys.exit</code> with a string)</td><td>1</td></tr>
+<tr><td>QEMU not installed</td><td>A Python traceback (<code>FileNotFoundError</code> from <code>Popen</code>)</td><td>1</td></tr>
+</tbody>
+</table>
+<p><code>make test</code> passes the exit code on, so it can gate a commit or a CI job. The count in <code>PASS: 14 checks</code> is <code>len(EXPECT)</code>; the two extra checks are not counted.</p>
+
+<h3>A real run</h3>
+<p>Output of <code>make -C src test</code> at the commit these pages were written against, on macOS with <code>i686-elf-gcc</code> and QEMU:</p>
+<pre data-lang="sh">
+$ time make -C src test
+python3 ../tests/qemu_test.py kernel.elf
+PASS: 14 checks
+make -C src test  6.25s user 0.11s system 30% cpu 20.796 total
+</pre>
+<p>Most of the 21 seconds is the sum of the waits in <code>STEPS</code> (19 s), plus boot and typing time.</p>
+
+<h2>Adding a check</h2>
+<ol>
+  <li>Decide what the kernel prints when the feature works. If it prints nothing distinctive, add a <code>kprintf</code> to the demo or command first; a line that only appears on success makes the best check.</li>
+  <li>Add a <code>(command, seconds)</code> pair to <a data-ref="tests/qemu_test.py#STEPS"></a>, before <code>("shutdown", 0.5)</code>. Give it enough time to finish: count the sleeps and CPU ticks the demo needs (1 tick = 10 ms), then add a margin.</li>
+  <li>Add the expected text to <a data-ref="tests/qemu_test.py#EXPECT"></a>, with a comment saying which feature it proves. Matching is plain substring search on the whole output, so pick text that cannot appear by accident, and mind the column padding of <code>ps</code>.</li>
+  <li>If the order of events matters, or a line must <em>not</em> appear, add a check next to the aging and "unreachable" ones, appending a message to <code>missing</code>.</li>
+  <li>Watch the pids: a new demo that is still alive when the next step runs shifts every later pid.</li>
+  <li>Run <code>make -C src test</code>, then break the feature on purpose once and confirm the test fails.</li>
+</ol>
+<p>For the allocator, add a <code>CHECK(…)</code> to <a data-ref="src/memory.c#mem_selftest"></a> instead. It runs at boot, and its summary line is already in <code>EXPECT</code>, so any new failing check fails the QEMU test too. Keep it independent of earlier heap state, or <code>memtest</code> will stop being reliable.</p>
+
+<h2>What is not tested</h2>
+<ul>
+  <li><b><code>memtest</code> itself.</b> Its output is the same text as the boot self-test, and substring search cannot tell one from the other, so a <code>memtest</code> that printed nothing would go unnoticed. The "needs an empty heap" refusal is never exercised.</li>
+  <li><b>The commands without expectations</b>: the second <code>ps</code>, <code>stats</code>, <code>help</code>, <code>prio</code>, <code>aging off</code>, <code>run hog</code> and the error messages for bad arguments.</li>
+  <li><b>Exact scheduling.</b> Nothing checks which process ran on which tick, that round robin alternates equal priorities, or that the new quantum of 3 ticks is actually used; only that the value was accepted.</li>
+  <li><b>Error paths of the managers</b>: a full process table, running out of stack slots, a full message queue (the producer retries), <code>kfree</code> of a bad pointer or a double free, illegal state transitions.</li>
+  <li><b>Stack overflow detection</b> (the canary shown by <code>ps</code>).</li>
+  <li><b>Faults in the null process</b>, which halt the system by design.</li>
+  <li><b>The fallback toolchain.</b> The test runs with whatever compiler built the kernel. The <a href="docs-site.html">CI workflow</a> builds with <code>gcc -m32</code> but does not run the test, because it installs no QEMU.</li>
+</ul>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="building.html">Build, run, debug</a>: the <code>test</code> target and the QEMU flags.</li>
+  <li><a href="memory.html">heap allocator</a> and <a href="stacks.html">stack allocator</a>: what <code>mem_selftest</code> tests.</li>
+  <li><a href="shell-commands.html">Shell commands</a>: every command the test types.</li>
+  <li><a href="scheduler.html">scheduler</a>: aging, which the ordering check verifies.</li>
+  <li><a href="checklist.html">Checklist mapping</a>: which assignment requirement each check demonstrates.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
