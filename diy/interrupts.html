@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>src/interrupt.c and src/isr.S — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/interrupt.c and src/isr.S</h1>
+<p class="tagline">The segment table, the interrupt table, the interrupt controller and the timer, and the code that runs when the CPU is interrupted.</p>
+<p class="hatnote">What a timer interrupt does once it reaches the scheduler is traced on <a href="life-of-a-tick.html">Life of a tick</a>. Where this fits in start-up: <a href="boot-sequence.html">Life of a boot</a>, step 7.</p>
+
+<aside class="infobox" data-file="src/interrupt.c" data-title="interrupt.c" data-context="interrupts_init is called once by kmain; the handlers are called from isr.S">
+  <span data-row="Assembly"><a data-ref="src/isr.S"></a></span>
+  <span data-row="Header"><a data-ref="src/interrupt.h"></a></span>
+  <span data-row="Vectors">0–31 CPU exceptions, 32–47 IRQ0–15</span>
+  <span data-row="Enabled IRQs">IRQ0 (timer), IRQ4 (COM1)</span>
+  <span data-row="Tick">100 Hz, <code>TICK_HZ</code></span>
+  <span data-row="Tests"><code>run crash</code> in <a data-ref="tests/qemu_test.py#EXPECT"></a></span>
+</aside>
+
+<p class="lead">An <b>interrupt</b> makes the CPU stop what it is doing, save just enough state to come back, and jump to a handler. Without interrupts the kernel could not take the CPU away from a process that never gives it up, and it would have to keep asking the serial port "has a key arrived?". This page covers the tables the CPU needs to find handlers (the GDT and IDT), the chips that produce hardware interrupts (the 8259 PIC and 8253 PIT), the assembly entry stubs, and the two C handlers.</p>
+
+<h2>Vocabulary</h2>
+<dl class="defs">
+<dt>Exception</dt><dd>An interrupt the CPU raises itself because of the instruction it is running: divide by zero (0), invalid opcode (6), general protection fault (13), page fault (14), and so on. Intel reserves vectors 0–31 for them.</dd>
+<dt>IRQ (interrupt request)</dt><dd>An interrupt from a device, such as the timer (IRQ0) or the serial port COM1 (IRQ4). Devices do not talk to the CPU directly; they raise a line on the PIC, which forwards one interrupt at a time.</dd>
+<dt>Vector</dt><dd>A number from 0 to 255 that identifies an interrupt. The CPU uses it as an index into the IDT.</dd>
+<dt>IDT (interrupt descriptor table)</dt><dd>An array in memory: entry <i>n</i> holds the address of the handler for vector <i>n</i>. The <code>lidt</code> instruction tells the CPU where it is.</dd>
+<dt>GDT (global descriptor table)</dt><dd>An array of segment descriptors. In protected mode every memory access goes through a segment. kacchiOS uses segments that cover all 4 GB from address 0, so they have no visible effect, but the CPU still requires the table.</dd>
+<dt>Selector</dt><dd>The value loaded into a segment register: the byte offset of a GDT entry (plus privilege bits). <code>0x08</code> is entry 1, <code>0x10</code> entry 2.</dd>
+<dt>EOI (end of interrupt)</dt><dd>A command the kernel writes to the PIC to say "I have handled that IRQ". Until the PIC gets it, it delivers no further interrupt from that line or from lower-priority lines.</dd>
+</dl>
+
+<h2>The path of an interrupt</h2>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 880 250" role="img" aria-label="From device to C handler: device, PIC, CPU, IDT, stub, C handler">
+  <defs><marker id="int-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="box ext" x="10" y="20" width="130" height="56" rx="8"/><text class="title" x="22" y="44">PIT timer</text><text class="small" x="22" y="64">IRQ0, 100 Hz</text>
+  <rect class="box ext" x="10" y="100" width="130" height="56" rx="8"/><text class="title" x="22" y="124">COM1 UART</text><text class="small" x="22" y="144">IRQ4, byte received</text>
+  <rect class="box ext" x="10" y="180" width="130" height="56" rx="8"/><text class="title" x="22" y="204">the CPU itself</text><text class="small" x="22" y="224">exception 0–31</text>
+  <rect class="box" x="190" y="50" width="140" height="76" rx="8"/><text class="title" x="202" y="74">8259 PIC</text><text class="small" x="202" y="94">mask 0xEE</text><text class="small" x="202" y="112">IRQ n → vector 32+n</text>
+  <rect class="box" x="380" y="80" width="140" height="96" rx="8"/><text class="title" x="392" y="104">CPU</text><text class="small" x="392" y="124">push EFLAGS, CS, EIP</text><text class="small" x="392" y="142">IF := 0 (gate 0x8E)</text><text class="small" x="392" y="160">jump via IDT[vector]</text>
+  <rect class="box" x="570" y="20" width="140" height="70" rx="8"/><text class="title" x="582" y="44">irqN stub</text><text class="small" x="582" y="64">pusha; push N</text><text class="mono" x="582" y="80">isr.S#IRQ</text>
+  <rect class="box" x="570" y="160" width="140" height="70" rx="8"/><text class="title" x="582" y="184">isrN stub</text><text class="small" x="582" y="204">push err?, N; pusha</text><text class="mono" x="582" y="220">isr_common</text>
+  <rect class="box ctx" x="740" y="20" width="130" height="70" rx="8"/><text class="title" x="752" y="44">irq_handler</text><text class="small" x="752" y="64">EOI, then</text><text class="small" x="752" y="80">sched_tick / preempt</text>
+  <rect class="box ctx" x="740" y="160" width="130" height="70" rx="8"/><text class="title" x="752" y="184">exception_</text><text class="title" x="752" y="202">handler</text><text class="small" x="752" y="220">kill the process</text>
+  <path class="wire" d="M140,48 L188,74" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M140,128 L188,104" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M330,98 L378,118" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M140,208 L378,160" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M520,110 L568,62" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M520,150 L568,190" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M710,55 L738,55" marker-end="url(#int-ah)"/>
+  <path class="wire" d="M710,195 L738,195" marker-end="url(#int-ah)"/>
+</svg>
+</div>
+<figcaption>Device interrupts go through the PIC; exceptions come from the CPU itself. Either way the CPU looks up the vector in the IDT and jumps to a small assembly stub in <code>isr.S</code>, which saves the registers and calls a C handler in <code>interrupt.c</code>.</figcaption>
+</figure>
+
+<h2>The GDT: flat segments</h2>
+<p>x86 protected mode translates every address through a <i>segment</i>: a base, a limit and access rights. Modern kernels make segmentation do nothing by using a base of 0 and a limit of 4 GB, so a "logical" address equals the physical one. kacchiOS does the same. It still needs its own GDT because the Multiboot standard says the loader's GDT may be invalid: the next time a segment register is loaded (on every interrupt, for example, <code>CS</code> is reloaded from the IDT selector) the CPU would read garbage.</p>
+<p><a data-ref="src/interrupt.c#interrupts_init"></a> builds three 8-byte descriptors in <a data-ref="src/interrupt.c#gdt"></a> using <a data-ref="src/interrupt.c#gdt_set"></a>:</p>
+<pre data-src="src/interrupt.c#gdt_set"></pre>
+<table>
+<thead><tr><th>Index</th><th>Selector</th><th>Access byte</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>0x00</code></td><td>0</td><td>The null descriptor. The CPU requires entry 0 to be unused; loading selector 0 into <code>DS</code> is allowed but any access through it faults.</td></tr>
+<tr><td>1</td><td><code>0x08</code></td><td><code>0x9A</code> = <code>1001 1010</code></td><td>present (bit 7), privilege ring 0 (bits 6–5 = 00), code/data descriptor (bit 4), type 1010 = <b>code, execute + read</b></td></tr>
+<tr><td>2</td><td><code>0x10</code></td><td><code>0x92</code> = <code>1001 0010</code></td><td>present, ring 0, code/data, type 0010 = <b>data, read + write</b></td></tr>
+</tbody>
+</table>
+<p>The <b>granularity byte</b> <code>0xCF</code> = <code>1100 1111</code> means: G = 1 (limit counted in 4 KB pages), D = 1 (32-bit code and stack), and limit bits 19–16 = <code>0xF</code>. With <code>limit_low = 0xFFFF</code>, the limit is <code>0xFFFFF</code> pages × 4 KB = 4 GB.</p>
+<p>Loading the table is done in assembly, because C cannot write segment registers:</p>
+<pre data-src="src/isr.S#gdt_flush"></pre>
+<p><code>lgdt</code> only tells the CPU where the table is; the segment registers still hold their old cached descriptors. The <code>movw</code> instructions reload <code>DS</code>, <code>ES</code>, <code>FS</code>, <code>GS</code> and <code>SS</code> with <code>0x10</code>. <code>CS</code> cannot be the target of a <code>mov</code>, so <code>ljmp $0x08, $1f</code> does a <b>far jump</b> to the very next instruction, which loads <code>CS</code> with <code>0x08</code> as a side effect. Then <code>ret</code> returns to C. The stack keeps working across the switch because the old and new <code>SS</code> both start at address 0.</p>
+
+<h2>The IDT: 48 interrupt gates</h2>
+<p>Each IDT entry is an 8-byte <b>gate</b> (<a data-ref="src/interrupt.c#idt_entry_t"></a>). <a data-ref="src/interrupt.c#idt_set"></a> fills one:</p>
+<pre data-src="src/interrupt.c#idt_set"></pre>
+<ul>
+<li>The handler address is split into <code>offset_low</code> and <code>offset_high</code>, a layout kept for compatibility with the 80286.</li>
+<li><code>selector = 0x08</code>: run the handler in the kernel code segment from the GDT above.</li>
+<li><code>type_attr = 0x8E</code> = <code>1000 1110</code>: present, ring 0, type 1110 = <b>32-bit interrupt gate</b>. An interrupt gate clears <code>IF</code> on entry, so every handler starts with interrupts disabled and cannot itself be interrupted. (A <i>trap</i> gate, <code>0x8F</code>, would leave them on.) The kernel relies on this: <a data-ref="src/scheduler.c#resched"></a> must run with interrupts off.</li>
+</ul>
+<p><code>interrupts_init</code> points vectors 0–31 at the exception stubs and 32–47 at the IRQ stubs, then calls <a data-ref="src/isr.S#idt_load"></a>, which runs <code>lidt</code>. The table has 48 entries (<a data-ref="src/interrupt.c#idt"></a>), so <code>idt_ptr.limit</code> is 48 × 8 − 1 = 383. Any other vector, for example a software <code>int $0x80</code>, is outside the table and causes a general protection fault.</p>
+<p>The stub addresses come from two tables in <code>.data</code>, generated with the assembler's <code>.irp</code> loop: <a data-ref="src/isr.S#isr_stub_table"></a> (32 entries) and <a data-ref="src/isr.S#irq_stub_table"></a> (16 entries).</p>
+
+<h2>Exception stubs and <code>int_frame_t</code></h2>
+<p>When an exception happens in ring 0, the CPU pushes <code>EFLAGS</code>, <code>CS</code> and <code>EIP</code>. For some exceptions it also pushes an <b>error code</b> (for a page fault, why the access failed; for a general protection fault, the offending selector). For others it does not. The C handler wants one fixed layout, so the stubs even it out. Each exception gets a stub from one of two macros:</p>
+<pre data-src="src/isr.S#ISR_NOERR"></pre>
+<pre data-src="src/isr.S#ISR_ERR"></pre>
+<p><code>ISR_NOERR</code> pushes a <b>dummy error code</b> of 0, then the vector number. <code>ISR_ERR</code> pushes only the vector number, because the CPU already pushed a real error code. kacchiOS uses <code>ISR_ERR</code> for vectors 8, 10, 11, 12, 13, 14, 17, 21, 29 and 30, the exceptions for which the CPU pushes an error code. Getting one wrong would shift every field by 4 bytes, and <code>iret</code> would pop the error code as the return address.</p>
+<p>Both jump to the common part:</p>
+<pre data-src="src/isr.S#isr_common"></pre>
+<p><code>pusha</code> pushes the eight general-purpose registers. <code>pushl %esp</code> then pushes the current stack pointer, which is the address of everything just saved: the C handler receives it as an <code>int_frame_t*</code>. Reading the stack upward from that address gives exactly the struct's fields, lowest address first:</p>
+<pre data-src="src/interrupt.h#int_frame_t"></pre>
+<table>
+<thead><tr><th>Fields</th><th>Pushed by</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td><code>edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax</code></td><td><code>pusha</code> (last pushed = lowest address = <code>edi</code>)</td><td><code>esp_dummy</code> is <code>ESP</code> as it was before <code>pusha</code>; <code>popa</code> skips it</td></tr>
+<tr><td><code>int_no</code>, <code>err_code</code></td><td>the stub (and the CPU, for <code>err_code</code> on <code>ISR_ERR</code> vectors)</td><td>the vector number and the real or dummy error code</td></tr>
+<tr><td><code>eip, cs, eflags</code></td><td>the CPU</td><td>where to return; for a fault, <code>eip</code> is the faulting instruction</td></tr>
+</tbody>
+</table>
+<p>There is no saved <code>ESP</code>/<code>SS</code> pair at the end: the CPU pushes those only when the interrupt changes privilege level, and in kacchiOS everything runs in ring 0.</p>
+<div class="callout"><b>The tail of <code>isr_common</code> never runs today</b><p>After <code>call exception_handler</code> come <code>popa</code>, <code>addl $8, %esp</code> (drop <code>int_no</code> and <code>err_code</code>) and <code>iret</code>. They describe the correct way back, but <a data-ref="src/interrupt.c#exception_handler"></a> never returns: it either halts or switches away from a process that will never be scheduled again.</p></div>
+
+<h2>IRQ stubs</h2>
+<pre data-src="src/isr.S#IRQ"></pre>
+<p>IRQ stubs are simpler. The CPU never pushes an error code for a hardware interrupt, and the C handler needs only the IRQ number, not the registers. So the stub saves the registers with <code>pusha</code>, passes the number as an ordinary C argument (<code>pushl $\n</code>), calls <a data-ref="src/interrupt.c#irq_handler"></a>, discards the argument, restores the registers and returns with <code>iret</code>, which pops <code>EIP</code>, <code>CS</code> and <code>EFLAGS</code> (restoring the interrupted code's <code>IF</code>).</p>
+<div class="callout why"><b>"May call resched() and switch stacks"</b><p>The comment on <code>call irq_handler</code> is the key to preemption. If <code>irq_handler</code> decides to switch processes, <a data-ref="src/ctxsw.S#ctxsw"></a> moves to another process's stack and the call does not return for now. The interrupted process's <code>pusha</code> block and CPU frame stay on <i>its</i> stack. When it is scheduled again, <code>ctxsw</code> returns into <code>resched</code>, which returns to <code>irq_handler</code>, which returns here: <code>popa</code> and <code>iret</code> then resume the process exactly where the timer interrupted it. <a href="life-of-a-tick.html">Life of a tick</a> follows this register by register.</p></div>
+
+<h2>The 8259 PIC</h2>
+<p>The PC has two 8259 Programmable Interrupt Controllers: the <i>master</i> handles IRQ0–7, and the <i>slave</i> handles IRQ8–15 and signals the master on IRQ2 (the <b>cascade</b>). Each turns "line <i>n</i> is raised" into "interrupt the CPU with vector <i>offset + n</i>".</p>
+<h3>Why remap</h3>
+<p>The BIOS sets the master's offset to 8, so IRQ0–7 arrive on vectors 8–15. But Intel reserves vectors 0–31 for CPU exceptions: the timer (IRQ0) would arrive on vector 8, which is <i>double fault</i>, and COM1 (IRQ4) on vector 12, <i>stack fault</i>. The kernel could not tell a timer tick from a crash. <a data-ref="src/interrupt.c#pic_remap"></a> reprograms both chips:</p>
+<pre data-src="src/interrupt.c#pic_remap"></pre>
+<table>
+<thead><tr><th>Write</th><th>Master (<code>0x20</code>/<code>0x21</code>)</th><th>Slave (<code>0xA0</code>/<code>0xA1</code>)</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>ICW1 to the command port</td><td><code>0x11</code></td><td><code>0x11</code></td><td>start initialization; ICW4 will follow; cascade mode, edge triggered</td></tr>
+<tr><td>ICW2 to the data port</td><td><code>32</code></td><td><code>40</code></td><td>vector offset: IRQ0–7 → 32–39, IRQ8–15 → 40–47</td></tr>
+<tr><td>ICW3</td><td><code>0x04</code></td><td><code>0x02</code></td><td>master: a slave sits on IRQ2 (bit 2); slave: its cascade identity is 2</td></tr>
+<tr><td>ICW4</td><td><code>0x01</code></td><td><code>0x01</code></td><td>8086/88 mode (the alternative is the 8080 mode of the 1970s)</td></tr>
+<tr><td>OCW1, the mask</td><td><code>0xEE</code></td><td><code>0xFF</code></td><td>a 1 bit masks that IRQ</td></tr>
+</tbody>
+</table>
+<p><code>0xEE</code> = <code>1110 1110</code>: bits 0 and 4 are clear, so only <b>IRQ0 (timer)</b> and <b>IRQ4 (COM1)</b> can interrupt. Every other line, including the cascade IRQ2, stays masked, and the slave masks all of its lines. A device the kernel has no driver for therefore cannot produce interrupts nobody handles. <a data-ref="src/io.h#io_wait"></a> between writes gives the old chip time to process each one (it writes to the unused port <code>0x80</code>).</p>
+
+<h3>EOI</h3>
+<pre data-src="src/interrupt.c#pic_eoi"></pre>
+<p>Writing <code>0x20</code> to a PIC's command port is the non-specific EOI. An IRQ from the slave went through both chips, so both need one; an IRQ from the master needs only the master's. In kacchiOS only IRQ0 and IRQ4 are enabled, so in practice only the master gets EOIs.</p>
+
+<h2>The 8253/8254 PIT</h2>
+<pre data-src="src/interrupt.c#pit_init"></pre>
+<p>The Programmable Interval Timer counts down from a <b>divisor</b> at a fixed input clock of 1.193182 MHz and raises IRQ0 every time it reaches zero. To get <a data-ref="src/interrupt.h#TICK_HZ"></a> = 100 interrupts a second, the divisor is 1193182 / 100 = <b>11931</b> (<code>0x2E9B</code>, integer division). The real rate is 1193182 / 11931 ≈ 100.007 Hz, close enough that one tick is treated as 10 ms everywhere.</p>
+<p>The command byte <code>0x36</code> = <code>00 11 011 0</code> sent to port <code>0x43</code> selects channel 0 (the one wired to IRQ0), "low byte then high byte" access, mode 3 (square wave, which reloads the divisor automatically and so repeats forever), and binary counting. The divisor then goes to channel 0's data port <code>0x40</code>, low byte (<code>0x9B</code>) first.</p>
+<p>The divisor must fit in 16 bits, so <code>pit_init</code> works for rates from about 19 Hz upward. kacchiOS calls it only with 100.</p>
+
+<h2>Initialization order</h2>
+<pre data-src="src/interrupt.c#interrupts_init"></pre>
+<p>All of it runs with interrupts disabled (<code>cli</code> in <a data-ref="src/boot.S#start"></a>). After it returns, the PIT is already counting and the PIC will forward IRQ0, but the CPU ignores the request until the first <code>sti</code>, which happens in <a data-ref="src/process.c#proc_bootstrap"></a> when the shell first runs (<a href="boot-sequence.html">Life of a boot</a>, step 12). The GDT comes first because the IDT entries name selector <code>0x08</code>, which must exist in the GDT by the time any interrupt is taken.</p>
+
+<h2>The C handlers</h2>
+<h3><code>exception_handler</code>: kill the faulting process</h3>
+<pre data-src="src/interrupt.c#exception_handler"></pre>
+<p>A CPU exception in kacchiOS is always a bug in the code that was running, which is the code of the <code>current</code> process. The handler prints the vector, its name from <a data-ref="src/interrupt.c#exception_names"></a>, the process and the faulting address. Then:</p>
+<ul>
+<li>If the faulting process is the <b>null process</b> (pid 0), the kernel has nothing to fall back on: null is what runs when nothing else can, and it is <code>kmain</code> itself. The handler halts the machine with <code>cli; hlt</code>.</li>
+<li>Otherwise it marks the process <code>TERMINATED</code> through <a data-ref="src/process.c#process_set_state"></a> and calls <a data-ref="src/scheduler.c#resched"></a>. A <code>TERMINATED</code> process is never picked again, so execution never returns to the faulting instruction, and the null process's <a data-ref="src/process.c#process_reap"></a> later frees its stack and heap blocks.</li>
+</ul>
+<p>This is a small version of what a real OS does when a program crashes (on Linux, a signal such as <code>SIGFPE</code> or <code>SIGSEGV</code> that ends the process): one process dies, the system survives.</p>
+<h3>Real output: <code>run crash</code></h3>
+<p><a data-ref="src/shell.c#demo_crash"></a> divides by zero in inline assembly, so the compiler cannot remove or pre-compute the division. Captured from QEMU, followed by <code>ps</code>:</p>
+<pre>
+kacchiOS&gt; run crash
+created 'crash' pid 2 priority 10
+kacchiOS&gt; [crash 2] dividing by zero...
+
+[CPU] exception 0 (Divide by zero) in process 2 'crash' at eip=0x00102922
+[CPU] terminating process 2
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     120         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+</pre>
+<p>Notes on the output:</p>
+<ul>
+<li>The shell (priority 31) prints its next prompt before the crash process (priority 10) gets the CPU, so <code>[crash 2]</code> appears after <code>kacchiOS&gt;</code>.</li>
+<li><code>eip=0x00102922</code> lies inside <code>demo_crash</code>, which starts at <code>0x00102900</code> in this build. A divide error is a <i>fault</i>, so the saved <code>EIP</code> points at the <code>divl</code> instruction itself, not the one after it.</li>
+<li>"unreachable" is never printed. In <code>ps</code>, pid 2 is gone: the null process reaped it.</li>
+</ul>
+<div class="callout warn"><b>A fault in the shell kills the shell</b><p>The handler does not distinguish the shell from a demo. If pid 1 faulted, it would be terminated like any other process, and with no shell left the system would run only the null process (and any demos still alive), with nothing reading input.</p></div>
+
+<h3><code>irq_handler</code>: the order matters</h3>
+<pre data-src="src/interrupt.c#irq_handler"></pre>
+<ol>
+<li><b>IRQ4: drain the UART first.</b> <a data-ref="src/serial.c#serial_irq"></a> reads every waiting byte into the ring buffer and wakes the process blocked in <code>console_getc</code>. Reading the bytes is what makes the UART lower its interrupt request, so it happens before the PIC is told the interrupt is handled.</li>
+<li><b>Send the EOI.</b> See the callout below.</li>
+<li><b>Let the scheduler decide.</b> For the timer, <a data-ref="src/scheduler.c#sched_tick"></a> counts the tick, wakes sleepers, ages waiting processes, and switches if the time slice is used up or if a sleeper that just woke outranks the current process (aging alone never cuts a time slice short). For anything else (in practice IRQ4), <a data-ref="src/scheduler.c#sched_check_preempt"></a> switches if a process that just woke up outranks the current one; typing a key is how the priority-31 shell gets the CPU back from a demo.</li>
+</ol>
+<div class="callout why"><b>Why the EOI comes before <code>sched_tick</code></b><p>Step 3 may call <code>resched</code>, which switches to another process, and the current call to <code>irq_handler</code> then does not finish until the interrupted process runs again, which could be much later. If the EOI came after, the PIC would still consider IRQ0 "in service" and would deliver no more timer interrupts in the meantime. The new process would run without ticks, so nothing could preempt it, and a CPU-bound process would keep the CPU forever. Sending the EOI first is safe: the CPU's <code>IF</code> is still 0 (interrupt gate), so the PIC cannot interrupt this handler before it is done or has switched away.</p></div>
+
+<h2><code>irq_save</code>, <code>irq_restore</code>, <code>irq_enable</code></h2>
+<p>kacchiOS runs on one CPU. If interrupts are disabled, no timer tick can arrive, so no other process can run: the code has the machine to itself. The kernel uses that instead of locks to protect shared data such as the process table, the heap and the serial buffer. <a data-ref="src/interrupt.h"></a> provides three helpers:</p>
+<pre data-src="src/interrupt.h#irq_save"></pre>
+<pre data-src="src/interrupt.h#irq_restore"></pre>
+<pre data-src="src/interrupt.h#irq_enable"></pre>
+<p><code>irq_save</code> copies <code>EFLAGS</code> to a register (<code>pushfl; popl</code>), then clears <code>IF</code>. <code>irq_restore</code> re-enables interrupts only if bit 9 (<code>0x200</code>, the <code>IF</code> bit) was set in the saved copy. That makes the pair <b>nestable</b>: <a data-ref="src/serial.c#kprintf"></a> uses it and can be called both from a normal process (interrupts on, restored to on) and from inside <code>exception_handler</code> (interrupts already off, left off). A plain <code>cli</code> … <code>sti</code> pair would turn interrupts on in the middle of a handler. <code>irq_enable</code> is an unconditional <code>sti</code>, used exactly twice: by <code>kmain</code> after start-up and by <a data-ref="src/process.c#proc_bootstrap"></a> for each new process.</p>
+<p>The <code>"memory"</code> clobber in each <code>asm</code> tells the compiler not to move memory reads or writes across the instruction, so shared variables are really accessed inside the protected region.</p>
+
+<h2>Full source</h2>
+<pre data-src="src/interrupt.c" data-caption="src/interrupt.c"></pre>
+<pre data-src="src/isr.S" data-caption="src/isr.S"></pre>
+
+<h2>See also</h2>
+<ul>
+<li><a href="life-of-a-tick.html">Life of a tick</a>: a timer interrupt from the PIT to a context switch and back.</li>
+<li><a href="scheduler.html">Scheduler</a>: <code>sched_tick</code>, <code>sched_check_preempt</code>, <code>resched</code>.</li>
+<li><a href="ctxsw.html">Context switch</a>: how an IRQ handler ends up on another process's stack.</li>
+<li><a href="serial.html">src/serial.c</a>: the IRQ4 side.</li>
+<li><a href="process.html">Process manager</a>: the state machine that <code>exception_handler</code> uses.</li>
+<li><a href="boot.html">src/boot.S and src/link.ld</a>: the <code>cli</code> that keeps all this off until it is ready.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

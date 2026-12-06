@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Constraints and why — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Constraints and why</h1>
+<p class="tagline">Decisions in kacchiOS that look odd until you know what bare metal, the C compiler or a single CPU would do otherwise, each with the code that carries it.</p>
+<p class="hatnote">Terms used here are explained in <a href="concepts.html">OS concepts from zero</a>. The overall structure is on <a href="architecture.html">Architecture</a>.</p>
+
+<p class="lead">Most of these choices come from three facts. There is nothing underneath the kernel: no C library, no other OS, no memory protection. There is exactly one CPU. And the system is a teaching kernel that runs in QEMU, so it prefers the simplest mechanism that is correct over one that scales. Each section names the constraint, shows where the code deals with it, and says what would break if it were "cleaned up".</p>
+
+<h2>No C library</h2>
+<p>A hosted program gets <code>memset</code>, <code>strcmp</code>, <code>printf</code> and <code>&lt;stdarg.h&gt;</code> from libc and the compiler's headers. The kernel is built with <code>-nostdinc</code>, so not even the standard headers are available, and there is no libc to link against. Everything the kernel needs it writes itself: <a data-ref="src/types.h"></a> defines <code>uint32_t</code>, <code>size_t</code> and <code>NULL</code>; <a data-ref="src/string.c"></a> has <a data-ref="src/string.c#strlen"></a>, <a data-ref="src/string.c#strcmp"></a>, <a data-ref="src/string.c#strncpy_safe"></a>, <a data-ref="src/string.c#memset"></a>, <a data-ref="src/string.c#memcpy"></a> and <a data-ref="src/string.c#atoi"></a>.</p>
+<p><code>memset</code> and <code>memcpy</code> are needed even where the C code never calls them by name. GCC may turn a struct assignment or a large zero-initialization into a call to them, so they must exist or linking fails (the comment above <a data-ref="src/string.c#memset"></a> says so).</p>
+<p><a data-ref="src/serial.c#kprintf"></a> takes a variable number of arguments. Without <code>&lt;stdarg.h&gt;</code>, it defines <code>va_list</code>, <code>va_start</code>, <code>va_arg</code> and <code>va_end</code> itself, directly on GCC's built-ins:</p>
+<pre data-src="src/serial.c#L114-L117"></pre>
+<p>It supports only what the kernel uses: <code>%d %u %x %s %c %p %%</code>, with an optional <code>-</code>, <code>0</code> and width. There is no <code>%ld</code> and no floating point.</p>
+
+<h2>Freestanding compiler flags</h2>
+<pre data-src="src/Makefile#CFLAGS"></pre>
+<dl class="defs">
+  <dt><code>-m32</code></dt><dd>Generate 32-bit x86 code. QEMU's Multiboot loader starts the kernel in 32-bit protected mode, and the host compiler on Linux is usually 64-bit (<code>gcc-multilib</code> supplies the 32-bit support). On macOS the Makefile prefers an <code>i686-elf</code> cross compiler (<a data-ref="src/Makefile#CC"></a>).</dd>
+  <dt><code>-ffreestanding</code></dt><dd>Tell GCC there is no hosted environment: <code>main</code> is not special and the standard library may not exist.</dd>
+  <dt><code>-fno-builtin</code></dt><dd>Do not treat <code>memset</code>, <code>strlen</code> and friends as compiler built-ins with known library behavior; call the kernel's own functions.</dd>
+  <dt><code>-nostdinc</code></dt><dd>Do not search the system's include directories. A stray <code>#include &lt;stdio.h&gt;</code> fails to compile instead of silently pulling in a header for a libc that is not there. <code>-I.</code> adds <code>src/</code>, so <code>"types.h"</code> and friends are found.</dd>
+  <dt><code>-fno-stack-protector</code></dt><dd>Stack protection inserts calls to <code>__stack_chk_fail</code> and reads a guard value set up by libc. Neither exists here.</dd>
+  <dt><code>-fno-pie -fno-pic</code></dt><dd>Position-independent code needs a loader that relocates the program. The kernel is linked to run at exactly 1 MB (<a data-ref="src/link.ld"></a>) and uses absolute addresses.</dd>
+</dl>
+
+<h2>One CPU, so interrupts off instead of locks</h2>
+<p>There is no lock, mutex or semaphore anywhere in the kernel. Shared data is protected by turning interrupts off:</p>
+<pre data-src="src/interrupt.h#irq_save"></pre>
+<pre data-src="src/interrupt.h#irq_restore"></pre>
+<p>This is correct only because kacchiOS runs on a single CPU. There, the only way another process can run in the middle of a function is a hardware interrupt whose handler calls the scheduler. With IF cleared, no hardware interrupt is accepted, so the bracketed code runs to the end undisturbed. <code>irq_restore</code> puts back the <em>previous</em> state instead of always enabling, so brackets nest safely.</p>
+<div class="callout warn"><b>Consequences</b><p>Critical sections must be short: while interrupts are off, timer ticks and typed characters wait. <a data-ref="src/serial.c#kprintf"></a> keeps interrupts off for a whole line, which is the longest critical section in the kernel. On a machine with two CPUs this scheme would be wrong: the other CPU ignores your <code>cli</code>.</p></div>
+<p>The same discipline lets the scheduler work at all: <a data-ref="src/scheduler.c#resched"></a> must be called with interrupts off, and every caller arranges that. The full set of rules is on <a href="architecture.html">Architecture</a>.</p>
+
+<h2>Everything runs in ring 0, with no paging</h2>
+<p>x86 has privilege levels called rings; ring 0 can do anything, ring 3 is for ordinary programs. kacchiOS builds only ring-0 segments (<code>access</code> <code>0x9A</code> and <code>0x92</code> in <a data-ref="src/interrupt.c#interrupts_init"></a>) and ring-0 interrupt gates (<a data-ref="src/interrupt.c#idt_set"></a>). Paging is never turned on. So every process runs with full privilege and can read or write any address, including the kernel, the heap and other processes' stacks.</p>
+<p>This keeps the kernel small: no system-call mechanism, no page tables, no copying between address spaces. A process calls <a data-ref="src/process.c#send"></a> or <a data-ref="src/memory.c#kmalloc"></a> as an ordinary C function. The price is that a bad pointer can corrupt anything, silently. What the kernel <em>can</em> catch:</p>
+<ul>
+  <li><b>CPU exceptions.</b> A divide by zero, invalid opcode or general protection fault enters <a data-ref="src/interrupt.c#exception_handler"></a>, which terminates only the faulting process. If the null process faults there is nothing to fall back to, and the system halts.</li>
+  <li><b>Bad <code>kfree</code> calls.</b> <a data-ref="src/memory.c#valid_block"></a> checks that the pointer lies in the heap and that the header carries <a data-ref="src/memory.c#BLOCK_MAGIC"></a>; double frees are refused too.</li>
+  <li><b>Stack overflow, after the fact.</b> <a data-ref="src/process.c#process_create"></a> writes <a data-ref="src/process.h#STACK_CANARY"></a> at the bottom of each stack; <code>ps</code> reports <code>SMASHED</code> if it changed (<a data-ref="src/process.c#process_stack_ok"></a>). Nothing stops the overflow itself.</li>
+</ul>
+<div class="callout"><b>Why the faulting process can simply be dropped</b><p><code>exception_handler</code> marks the process <code>TERMINATED</code> and calls <code>resched</code>, which never returns to it. The interrupt frame left on its stack is thrown away when the reaper frees the stack. There is no need to "fix" the faulting instruction.</p></div>
+
+<h2>Reaping is deferred</h2>
+<p>When a process ends, <a data-ref="src/process.c#process_exit"></a> only marks it <code>TERMINATED</code> and switches away. Its stack and leaked heap blocks are freed later by <a data-ref="src/process.c#process_reap"></a>, which runs in the null process's loop and at the start of every <a data-ref="src/process.c#process_create"></a>.</p>
+<p>The reason: a process cannot free the stack it is running on. <code>process_exit</code> is itself running on that stack, and so are <code>resched</code> and <code>ctxsw</code>, which it calls to leave. If the stack slots were returned first, the next <code>stack_alloc</code> could hand them to a new process whose initial frame would overwrite them while they are still in use. Once a process is <code>TERMINATED</code> it is never <code>current</code> again, so another process can free its stack safely.</p>
+<p><a data-ref="src/process.c#process_kill"></a> on another process works the same way: the victim is <code>READY</code>, <code>BLOCKED</code> or <code>SLEEPING</code>, not running, so marking it <code>TERMINATED</code> is enough; it is never picked again.</p>
+
+<h2>Fixed-size tables</h2>
+<p>The kernel never allocates memory for its own bookkeeping. Every table has a size fixed at compile time:</p>
+<table>
+  <tr><th>Limit</th><th>Value</th><th>What happens when it is reached</th></tr>
+  <tr><td><a data-ref="src/process.h#NPROC"></a></td><td>16 (pid 0 is the null process, pid 1 normally the shell)</td><td><a data-ref="src/process.c#process_create"></a> returns <code>SYSERR</code>; the shell prints "could not create".</td></tr>
+  <tr><td><a data-ref="src/process.h#MSGQ_LEN"></a></td><td>8 messages per process</td><td><a data-ref="src/process.c#send"></a> returns <code>SYSERR</code>. <a data-ref="src/shell.c#demo_producer"></a> handles it by sleeping 10 ms and retrying.</td></tr>
+  <tr><td><a data-ref="src/memory.h#STACK_SLOTS"></a></td><td>64 slots of 4 KB</td><td><a data-ref="src/memory.c#stack_alloc"></a> returns <code>NULL</code>. With the default 8 KB stacks that is 32 stacks, so the 16-entry process table runs out first.</td></tr>
+  <tr><td><a data-ref="src/serial.c#RX_BUF_SIZE"></a></td><td>128 bytes of typed input</td><td><a data-ref="src/serial.c#serial_irq"></a> drops further bytes until the shell reads some.</td></tr>
+  <tr><td><a data-ref="src/process.h#PNAME_LEN"></a>, <a data-ref="src/shell.c#MAX_INPUT"></a>, <a data-ref="src/shell.c#MAX_ARGS"></a></td><td>16, 128, 4</td><td>Names are cut to 15 characters and input lines to 127. <a data-ref="src/shell.c#split"></a> splits out at most four words; the rest of the line stays attached to the fourth (no command uses more than three).</td></tr>
+</table>
+<p>Fixed arrays need no allocator, cannot fail halfway through creating a process, and make every lookup a simple index or a scan of a few entries. Sixteen processes is plenty for the demos.</p>
+
+<h2>Output polls, input interrupts</h2>
+<p><a data-ref="src/serial.c#serial_putc"></a> spins until the UART's transmit register is empty, then writes the byte. Output is short and the kernel needs it before interrupts work (the boot banner is printed before <code>interrupts_init</code>), so polling is the simplest correct choice.</p>
+<p>Input is different: a process waiting for a key could wait forever, and spinning would waste the CPU that other processes need. So once processes exist, the UART raises IRQ 4 for each byte (<a data-ref="src/serial.c#serial_enable_rx_irq"></a>), <a data-ref="src/serial.c#serial_irq"></a> moves bytes into a ring buffer and wakes the waiting process, and <a data-ref="src/serial.c#console_getc"></a> blocks the caller while the buffer is empty. The polling reader <a data-ref="src/serial.c#serial_getc"></a> still exists, but nothing calls it.</p>
+<p>The IRQ handler drains the UART <em>before</em> sending the end-of-interrupt, and sends the EOI <em>before</em> any scheduling (<a data-ref="src/interrupt.c#irq_handler"></a>). The scheduler may switch to another process inside that call, and that process may run a long time before this handler finishes; if the EOI were sent after, the PIC would hold back every further timer tick until then.</p>
+
+<h2>A fixed 1 MB heap; RAM size is never asked</h2>
+<p>A Multiboot loader can tell the kernel how much memory the machine has, if the header asks for it (flag bit 1) and the kernel reads the information structure whose address arrives in <code>ebx</code>. kacchiOS's header has flags <code>0</code> (<a data-ref="src/boot.S#~0x00000000"></a>) and <a data-ref="src/boot.S#start"></a> ignores <code>ebx</code>. Instead, <a data-ref="src/memory.c#memory_init"></a> simply uses the 1 MB after the kernel for the heap (<a data-ref="src/memory.h#HEAP_SIZE"></a>) and the next 256 KB for stacks.</p>
+<p>That needs about 2.3 MB of RAM in total, which any PC and QEMU's <code>-m 64M</code> (<a data-ref="src/Makefile#run"></a>) have. Parsing the memory map would add code without changing what the demos show.</p>
+
+<h2>The null process must always be runnable</h2>
+<p><a data-ref="src/scheduler.c#resched"></a> assumes there is always some process to switch to. If there were none, it prints "no runnable process" and halts. The null process (pid 0) guarantees there is one: it has priority 0, never blocks, sleeps or waits for a message, and its loop in <a data-ref="src/kernel.c#kmain"></a> only reaps and executes <code>hlt</code>. <code>hlt</code> is not a state change; the null process stays <code>CURRENT</code>, and the next interrupt wakes the CPU. Whenever it is switched out, <code>resched</code> makes it <code>READY</code>.</p>
+<p>That is also why it is protected: <a data-ref="src/process.c#process_kill"></a> refuses pid 0, <a data-ref="src/process.c#send"></a> refuses to queue a message for it (it never calls <code>receive</code>), <a data-ref="src/process.c#process_set_priority"></a> refuses it, aging skips it, and a fault in it halts the system in <a data-ref="src/interrupt.c#exception_handler"></a> instead of terminating it.</p>
+
+<h2>The shell outranks everything aging can produce</h2>
+<p>The shell is created at <a data-ref="src/process.h#PRIO_MAX"></a> = 31 (<a data-ref="src/kernel.c#kmain"></a>), and aging stops at <a data-ref="src/scheduler.h#AGING_CAP"></a> = 30:</p>
+<pre data-src="src/scheduler.h#L8-L10"></pre>
+<p>Aging exists so that a low-priority process eventually gets the CPU. Without the cap, a process could age up to 31 and tie with the shell, and then the two would share the CPU round robin: after a key press the shell would have to wait for the other process's quantum to end. With the cap, an aged process stays strictly below the shell, so <a data-ref="src/scheduler.c#sched_check_preempt"></a> switches to the shell as soon as input wakes it. A demo given priority 31 explicitly (<code>run hog 31</code>) can still tie with the shell; aging cannot cause it.</p>
+
+<h2>Shared variables changed by interrupts are <code>volatile</code></h2>
+<p><a data-ref="src/scheduler.c#ticks"></a> and <code>cpu_ticks</code> in <a data-ref="src/process.h#pcb_t"></a> are increased by the timer interrupt, behind the back of whatever code is running. <a data-ref="src/shell.c#demo_hog"></a> loops until <code>cpu_ticks</code> reaches its limit, and <a data-ref="src/shell.c#demo_low"></a> spins until <a data-ref="src/shell.c#ticks_away"></a> (uptime minus its own <code>cpu_ticks</code>) changes. Without <code>volatile</code>, GCC at <code>-O2</code> may read the value once, see that nothing in the loop changes it, and turn the loop into an endless one.</p>
+
+<h2>A new process starts with a forged stack frame</h2>
+<p><a data-ref="src/ctxsw.S#ctxsw"></a> resumes a process by popping registers that the process pushed the last time it was switched out, then returning. A process that has never run has pushed nothing. So <a data-ref="src/process.c#process_create"></a> writes the frame <code>ctxsw</code> expects by hand: <code>eflags = 0x002</code>, four zeroed registers, and the address of <a data-ref="src/process.c#proc_bootstrap"></a> as the return address. <code>proc_bootstrap</code> enables interrupts (they are off during every switch), calls the entry function, and calls <a data-ref="src/process.c#process_exit"></a> if the entry function returns, so a process that simply returns is cleaned up like one that exits. See <a href="ctxsw.html">context switch</a>.</p>
+
+<h2>Shutdown only works in QEMU</h2>
+<p>A PC has no simple standard "power off" instruction; real hardware uses ACPI, which needs tables to be parsed. QEMU's emulated machine powers off when the value <code>0x2000</code> is written to I/O port <code>0x604</code>:</p>
+<pre data-src="src/shell.c#~outw(0x604"></pre>
+<p>On other emulators or real hardware that write does nothing; the shell then disables interrupts and halts the CPU for good (<code>cli; hlt</code> in a loop), which is as close to "off" as the kernel can get. <a data-ref="src/io.h#outw"></a> exists for this one 16-bit write.</p>
+
+<h2>Input typed before boot is lost</h2>
+<p><a data-ref="src/serial.c#serial_init"></a> writes <code>0xC7</code> to the UART's FIFO control register, which enables the FIFO and <em>clears</em> it:</p>
+<pre data-src="src/serial.c#~0xC7"></pre>
+<p>Anything typed (or piped into QEMU) before that point is thrown away. Scripts that drive the kernel, such as <a data-ref="tests/qemu_test.py"></a>, therefore wait for the <code>kacchiOS&gt; </code> prompt before typing the first command (see the comment in <code>main</code>). Clearing makes the UART start from a known state, whatever the firmware left in it.</p>
+
+<h2>The crash demo divides in assembly</h2>
+<p><a data-ref="src/shell.c#demo_crash"></a> must make the CPU really execute a division by zero, to show that <a data-ref="src/interrupt.c#exception_handler"></a> kills only that process. In C, <code>1 / 0</code> is undefined behavior: GCC may warn, compute something at compile time, or delete the expression because its result is unused. Inline assembly is opaque to the optimizer, so the <code>divl</code> instruction is emitted as written:</p>
+<pre data-src="src/shell.c#~divl"></pre>
+<p>The CPU raises exception 0, the kernel prints <code>[CPU] exception 0 (Divide by zero)</code> and terminates the process; the following <code>kprintf</code> never runs.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="architecture.html">Architecture</a>: memory map, global state, the interrupt-disable rules.</li>
+  <li><a href="interrupts.html">Interrupts</a>, <a href="serial.html">serial console</a>, <a href="process.html">process manager</a>, <a href="scheduler.html">scheduler</a>.</li>
+  <li><a href="building.html">Build, run, debug</a>: the toolchain behind the compiler flags.</li>
+  <li><a href="glossary.html">Glossary</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

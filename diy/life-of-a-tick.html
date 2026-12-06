@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Life of a timer tick — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Life of a timer tick</h1>
+<p class="tagline">How process A, in the middle of a loop, loses the CPU to process B: from the timer chip's pulse to B's <code>iret</code>, with both stacks drawn word by word.</p>
+<p class="hatnote">The pieces are documented one by one on <a href="interrupts.html">interrupts</a>, <a href="scheduler.html">scheduler</a> and <a href="ctxsw.html">context switch</a>. This page follows one preemption through all of them.</p>
+
+<p class="lead">Two processes, A and B, both have priority 10. A is CURRENT and computing (say it is the <code>hog</code> demo, which never waits). B is READY: it was itself preempted by an earlier tick, so its stack holds the same kind of frames that A's is about to get. A has used 4 of its 5 ticks of quantum, so <code>quantum_left</code> is 1. Press <b>Play</b>, or use the buttons or the arrow keys. Each step lights the code on the call path (top row) and the stack words it pushes or pops.</p>
+
+<h2>Walkthrough</h2>
+<div class="stepper">
+<div class="dia-scroll">
+<svg viewBox="0 0 900 500" role="img" aria-label="Call path of a timer interrupt and the stacks of processes A, B and a new process N">
+  <defs><marker id="lt-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+
+  <g id="f1"><rect class="box ext" x="10" y="12" width="88" height="46" rx="8"/><text class="title" x="54" y="33" text-anchor="middle">PIT</text><text class="small" x="54" y="49" text-anchor="middle">100 Hz</text></g>
+  <g id="f2"><rect class="box ext" x="108" y="12" width="88" height="46" rx="8"/><text class="title" x="152" y="33" text-anchor="middle">PIC</text><text class="small" x="152" y="49" text-anchor="middle">IRQ0 → 32</text></g>
+  <g id="f3"><rect class="box ext" x="206" y="12" width="88" height="46" rx="8"/><text class="title" x="250" y="33" text-anchor="middle">CPU</text><text class="small" x="250" y="49" text-anchor="middle">IDT gate</text></g>
+  <g id="f4"><rect class="box" x="304" y="12" width="88" height="46" rx="8"/><text class="title" x="348" y="33" text-anchor="middle">irq0</text><text class="small" x="348" y="49" text-anchor="middle">isr.S stub</text></g>
+  <g id="f5"><rect class="box" x="402" y="12" width="88" height="46" rx="8"/><text class="title" x="446" y="33" text-anchor="middle">irq_handler</text><text class="small" x="446" y="49" text-anchor="middle">EOI first</text></g>
+  <g id="f6"><rect class="box" x="500" y="12" width="88" height="46" rx="8"/><text class="title" x="544" y="33" text-anchor="middle">sched_tick</text><text class="small" x="544" y="49" text-anchor="middle">count, wake, age</text></g>
+  <g id="f7"><rect class="box" x="598" y="12" width="88" height="46" rx="8"/><text class="title" x="642" y="33" text-anchor="middle">resched</text><text class="small" x="642" y="49" text-anchor="middle">states</text></g>
+  <g id="f8"><rect class="box" x="696" y="12" width="88" height="46" rx="8"/><text class="title" x="740" y="33" text-anchor="middle">pick_next</text><text class="small" x="740" y="49" text-anchor="middle">round robin</text></g>
+  <g id="f9"><rect class="box ctx" x="794" y="12" width="96" height="46" rx="8"/><text class="title" x="842" y="33" text-anchor="middle">ctxsw</text><text class="small" x="842" y="49" text-anchor="middle">swap esp</text></g>
+  <path class="wire" d="M98,35 L106,35" marker-end="url(#lt-ah)"/><path class="wire" d="M196,35 L204,35" marker-end="url(#lt-ah)"/><path class="wire" d="M294,35 L302,35" marker-end="url(#lt-ah)"/><path class="wire" d="M392,35 L400,35" marker-end="url(#lt-ah)"/><path class="wire" d="M490,35 L498,35" marker-end="url(#lt-ah)"/><path class="wire" d="M588,35 L596,35" marker-end="url(#lt-ah)"/><path class="wire" d="M686,35 L694,35" marker-end="url(#lt-ah)"/><path class="wire" d="M686,48 L792,48" marker-end="url(#lt-ah)"/>
+
+  <text class="title" x="20" y="96">A's stack (being preempted)</text>
+  <text class="title" x="315" y="96">B's stack (preempted earlier)</text>
+  <text class="title" x="610" y="96">N's stack (brand new)</text>
+  <text class="small" x="20" y="112">higher addresses at the top; each push goes below</text>
+
+  <g id="a0"><rect class="box" x="20" y="120" width="270" height="34"/><text class="small" x="30" y="141">A's own frames: the code it was running</text></g>
+  <g id="a1"><rect class="box" x="20" y="154" width="270" height="34"/><text class="mono" x="30" y="175">EFLAGS (IF=1) · CS · EIP</text></g>
+  <g id="a2"><rect class="box" x="20" y="188" width="270" height="44"/><text class="mono" x="30" y="206">pusha: eax ecx edx ebx</text><text class="mono" x="30" y="222">       esp ebp esi edi</text></g>
+  <g id="a3"><rect class="box" x="20" y="232" width="270" height="30"/><text class="mono" x="30" y="251">0  (IRQ number argument)</text></g>
+  <g id="a4"><rect class="box" x="20" y="262" width="270" height="30"/><text class="mono" x="30" y="281">ret → irq0 stub</text></g>
+  <g id="a5"><rect class="box" x="20" y="292" width="270" height="44"/><text class="mono" x="30" y="310">resched: ebp edi esi ebx,</text><text class="mono" x="30" y="326">padding, new_sp, old_sp</text></g>
+  <g id="a6"><rect class="box" x="20" y="336" width="270" height="30"/><text class="mono" x="30" y="355">ret → resched</text></g>
+  <g id="a7"><rect class="box" x="20" y="366" width="270" height="34"/><text class="mono" x="30" y="387">ctxsw: ebp ebx esi edi</text></g>
+  <g id="a8"><rect class="box ctx" x="20" y="400" width="270" height="32"/><text class="mono" x="30" y="420">eflags (IF=0)   ← A-&gt;sp</text></g>
+
+  <g id="b0"><rect class="box" x="315" y="120" width="270" height="34"/><text class="small" x="325" y="141">B's own frames: where B was interrupted</text></g>
+  <g id="b1"><rect class="box" x="315" y="154" width="270" height="34"/><text class="mono" x="325" y="175">EFLAGS (IF=1) · CS · EIP</text></g>
+  <g id="b2"><rect class="box" x="315" y="188" width="270" height="44"/><text class="mono" x="325" y="206">pusha: eax ecx edx ebx</text><text class="mono" x="325" y="222">       esp ebp esi edi</text></g>
+  <g id="b3"><rect class="box" x="315" y="232" width="270" height="30"/><text class="mono" x="325" y="251">0  (IRQ number argument)</text></g>
+  <g id="b4"><rect class="box" x="315" y="262" width="270" height="30"/><text class="mono" x="325" y="281">ret → irq0 stub</text></g>
+  <g id="b5"><rect class="box" x="315" y="292" width="270" height="44"/><text class="mono" x="325" y="310">resched: ebp edi esi ebx,</text><text class="mono" x="325" y="326">padding, new_sp, old_sp</text></g>
+  <g id="b6"><rect class="box" x="315" y="336" width="270" height="30"/><text class="mono" x="325" y="355">ret → resched</text></g>
+  <g id="b7"><rect class="box" x="315" y="366" width="270" height="34"/><text class="mono" x="325" y="387">ctxsw: ebp ebx esi edi</text></g>
+  <g id="b8"><rect class="box ctx" x="315" y="400" width="270" height="32"/><text class="mono" x="325" y="420">eflags (IF=0)   ← B-&gt;sp</text></g>
+
+  <text class="small" x="610" y="216">top: stack_base + stack_size</text>
+  <g id="n0"><rect class="box" x="610" y="222" width="270" height="30"/><text class="mono" x="620" y="241">0  (fake return address)</text></g>
+  <g id="n1"><rect class="box" x="610" y="252" width="270" height="30"/><text class="mono" x="620" y="271">&amp;proc_bootstrap</text></g>
+  <g id="n2"><rect class="box" x="610" y="282" width="270" height="30"/><text class="mono" x="620" y="301">ebp = 0</text></g>
+  <g id="n3"><rect class="box" x="610" y="312" width="270" height="30"/><text class="mono" x="620" y="331">ebx = 0</text></g>
+  <g id="n4"><rect class="box" x="610" y="342" width="270" height="30"/><text class="mono" x="620" y="361">esi = 0</text></g>
+  <g id="n5"><rect class="box" x="610" y="372" width="270" height="28"/><text class="mono" x="620" y="390">edi = 0</text></g>
+  <g id="n6"><rect class="box ctx" x="610" y="400" width="270" height="32"/><text class="mono" x="620" y="420">0x002 eflags (IF=0) ← N-&gt;sp</text></g>
+  <text class="small" x="610" y="452">... rest of the 8 KB stack, unused ...</text>
+  <text class="mono" x="610" y="470">stack_base: 0xDEADBEEF canary</text>
+
+  <text class="small" x="20" y="452">CPU pushed a1; isr.S pushed a2 to a4; C code a5, a6;</text>
+  <text class="small" x="20" y="468">ctxsw a7, a8. B's stack has the same shape because</text>
+  <text class="small" x="20" y="484">B lost the CPU the same way. N's was written by process_create.</text>
+</svg>
+</div>
+<ol class="steps">
+<li data-lit="a0"><b>1. A is running</b>
+<p>A is CURRENT and executing ordinary code, with interrupts enabled (IF = 1 in EFLAGS). Its stack holds only its own function frames. In the PCB, <code>A-&gt;sp</code> holds an old, stale value from the last time A was switched out; the live stack pointer is the CPU's <code>esp</code>. <a data-ref="src/scheduler.c#quantum_left"></a> is 1.</p></li>
+
+<li data-lit="f1 f2 f3 a1"><b>2. The PIT fires IRQ0; the CPU enters the interrupt gate</b>
+<p>The 8253 timer, programmed by <a data-ref="src/interrupt.c#pit_init"></a> to divide its 1.193182 MHz clock by 11931, pulses every 10 ms. The PIC, remapped by <a data-ref="src/interrupt.c#pic_remap"></a>, turns IRQ0 into interrupt vector 32 and signals the CPU. The CPU finishes its current instruction, reads IDT entry 32, which <a data-ref="src/interrupt.c#idt_set"></a> made a 32-bit <b>interrupt gate</b> (<code>0x8E</code>) pointing at the <code>irq0</code> stub, and then, in hardware:</p>
+<ul><li>pushes EFLAGS (with IF = 1), CS and EIP onto <b>A's stack</b>. Kernel and processes all run in ring 0, so there is no privilege change, no stack switch, and no SS/ESP pushed;</li>
+<li>clears IF, because it is an interrupt gate (a trap gate would leave IF alone). No other interrupt can arrive until something sets IF again;</li>
+<li>jumps to the stub.</li></ul></li>
+
+<li data-lit="f4 a2 a3 a4"><b>3. The irq0 stub saves the general registers</b>
+<p>Each IRQ stub is one expansion of the <a data-ref="src/isr.S#IRQ"></a> macro. <code>pusha</code> pushes all eight general registers (eax, ecx, edx, ebx, the old esp, ebp, esi, edi). The C code about to run may freely use eax, ecx and edx, and A will need them back exactly. <code>pushl $0</code> pushes the IRQ number as the C argument, and <code>call irq_handler</code> pushes the return address back into the stub.</p>
+<pre data-src="src/isr.S#IRQ"></pre></li>
+
+<li data-lit="f5"><b>4. irq_handler acknowledges the interrupt first</b>
+<p><a data-ref="src/interrupt.c#irq_handler"></a> sees <code>irq == 0</code>. It skips the serial code (that is IRQ4) and calls <a data-ref="src/interrupt.c#pic_eoi"></a>, which writes <code>0x20</code> (End Of Interrupt) to the master PIC, <b>before</b> doing any scheduling. Until it gets an EOI, the PIC holds back IRQ0 and every lower-priority IRQ, which is all of them. If the handler sent EOI only on its way out, a switch to B would leave A's handler unfinished, possibly for a long time, and the timer would stay silent all that while: no more ticks, no more preemption.</p>
+<pre data-src="src/interrupt.c#irq_handler"></pre></li>
+
+<li data-lit="f6"><b>5. sched_tick does the per-tick bookkeeping</b>
+<p><a data-ref="src/scheduler.c#sched_tick"></a> increments the global <a data-ref="src/scheduler.c#ticks"></a> and <code>current-&gt;cpu_ticks</code>, A's count, which is how a hog measures the CPU time it has had. Then it walks the whole process table once:</p>
+<ul><li>a SLEEPING process has <code>sleep_ticks</code> decremented and becomes READY at 0;</li>
+<li>a READY process other than pid 0 has <code>wait_ticks</code> incremented, and every 10 ticks (<code>AGING_INTERVAL</code>) its effective <code>prio</code> goes up by 1, capped at 30. That is aging. B, waiting READY, is counted here.</li></ul></li>
+
+<li data-lit="f6 f7 a5"><b>6. The quantum runs out: resched</b>
+<p><code>quantum_left</code> goes from 1 to 0, so <code>sched_tick</code> calls <a data-ref="src/scheduler.c#resched"></a>. (Had it not reached 0, <code>sched_tick</code> would call <code>sched_check_preempt</code> only if a sleeper woke during this tick, and switch only if that process outranked A. Aging alone never preempts mid-quantum: a raised priority counts at the next <code>resched</code>.) In the source the chain is <code>irq_handler</code> &rarr; <code>sched_tick</code> &rarr; <code>resched</code>. In the built kernel, GCC at <code>-O2</code> compiles both calls as tail calls (<code>leave; jmp</code>): <code>irq_handler</code> and <code>sched_tick</code> remove their own frames and jump, so <code>resched</code>'s frame sits right under the stub's return address, and <code>resched</code> will return straight into the stub. <code>resched</code> saves the callee-saved registers it uses (ebp, edi, esi, ebx) and reserves some space.</p></li>
+
+<li data-lit="f8"><b>7. pick_next chooses B, round robin</b>
+<p><a data-ref="src/scheduler.c#pick_next"></a> scans the table starting just after A's pid and wrapping around: <code>proctab[(A + k) % 16]</code> for k = 1 to 16. It keeps the READY process with the highest <code>prio</code>, and only a <em>strictly</em> higher one replaces the current best. So among equal priorities the first one after A in circular order wins: that is the round robin. A itself is CURRENT, not READY, so it is not a candidate. B (priority 10) is the result; the null process (priority 0) loses.</p>
+<pre data-src="src/scheduler.c#pick_next"></pre></li>
+
+<li data-lit="f7"><b>8. resched updates the states</b>
+<p>A is still CURRENT, so <code>resched</code> asks whether to keep it: only if there is no candidate, or the candidate's priority is lower. B's 10 is not lower than A's 10, so A must go: A becomes READY (CURRENT &rarr; READY, checked by <a data-ref="src/process.c#process_set_state"></a>) with <code>wait_ticks = 0</code>. B becomes CURRENT, its <code>prio</code> drops back to <code>base_prio</code> (any aging bonus is used up), its <code>wait_ticks</code> is reset, <code>quantum_left = quantum</code> gives B a fresh 5 ticks, <code>current = B</code>, and <a data-ref="src/scheduler.c#switches"></a> is incremented. Then <code>ctxsw(&amp;A-&gt;sp, B-&gt;sp)</code>.</p>
+<pre data-src="src/scheduler.c#resched"></pre></li>
+
+<li data-lit="f9 a6 a7 a8"><b>9. ctxsw saves A</b>
+<p>The <code>call</code> pushed a return address into <code>resched</code>. <a data-ref="src/ctxsw.S#ctxsw"></a> pushes ebp, ebx, esi, edi (the registers the C calling convention says a function must preserve) and then EFLAGS. That EFLAGS has IF = 0, because we are inside the interrupt gate. Then <code>movl 24(%esp), %eax; movl %esp, (%eax)</code> stores the stack pointer into <code>A-&gt;sp</code>. That one word is now all A needs: every register A had is somewhere on the stack above it.</p>
+<pre data-src="src/ctxsw.S#ctxsw"></pre></li>
+
+<li data-lit="f9 b8 b7 b6"><b>10. ctxsw loads B</b>
+<p><code>movl 28(%esp), %esp</code> reads the second argument, B's saved stack pointer, into <code>esp</code>. This single instruction is the switch: from here on every push and pop uses B's stack. <code>popfl</code> restores the EFLAGS B saved (IF = 0, since B was also inside an interrupt), then edi, esi, ebx, ebp, and <code>ret</code> pops the return address B pushed when <em>it</em> called <code>ctxsw</code>, long ago. The CPU is now in B's <code>resched</code>, just after the <code>call ctxsw</code>, with B's registers.</p></li>
+
+<li data-lit="b5 b4 b3 b2"><b>11. B returns up its own call chain</b>
+<p>B's <code>resched</code> discards the arguments, pops its saved ebx, esi, edi and ebp, and returns. Thanks to the tail calls it returns directly into B's irq0 stub (in source terms: back through <code>sched_tick</code> and <code>irq_handler</code>, which have nothing left to do). The stub's <code>addl $4, %esp</code> drops the IRQ number, and <code>popa</code> restores all eight of B's general registers (the saved esp value is skipped). Interrupts are still off.</p></li>
+
+<li data-lit="b1 b0"><b>12. iret: B runs again</b>
+<p><code>iret</code> pops EIP, CS and EFLAGS, the three words the CPU pushed when the earlier tick interrupted B. That EFLAGS has IF = 1, so interrupts come back on in the same instruction that jumps to B's interrupted code. B continues exactly where it was, with every register as it left it. From B's point of view, the only sign anything happened is that the clock moved on.</p>
+<p>A's stack keeps all its frames, from a1 to a8, untouched, until some future <code>resched</code> picks A and steps 10 to 12 run on A's stack instead.</p></li>
+
+<li data-lit="f9 n6 n5 n4 n3 n2 n1 n0"><b>13. Variant: B is a brand-new process N</b>
+<p>If the next process has never run, <code>N-&gt;sp</code> points at the seven words <a data-ref="src/process.c#process_create"></a> wrote. <code>ctxsw</code> does exactly the same pops: <code>popfl</code> loads <code>0x002</code> (IF = 0), edi, esi, ebx and ebp load zeros, and <code>ret</code> pops <code>&amp;proc_bootstrap</code>. There is no interrupt frame on N's stack and nothing to return through. <a data-ref="src/process.c#proc_bootstrap"></a> starts with <code>esp</code> pointing at the fake return address 0, runs <code>sti</code> itself (the job <code>iret</code> did for B), and calls <code>entry(arg)</code>. The interrupt that caused the switch was already acknowledged in step 4, so the next tick arrives normally.</p>
+<pre data-src="src/process.c#proc_bootstrap"></pre></li>
+</ol>
+</div>
+
+<h2>What changed, and what did not</h2>
+<table>
+<thead><tr><th>Item</th><th>Before the tick</th><th>After</th></tr></thead>
+<tbody>
+<tr><td><code>current</code></td><td>A</td><td>B</td></tr>
+<tr><td>A's state, B's state</td><td>CURRENT, READY</td><td>READY, CURRENT</td></tr>
+<tr><td><code>A-&gt;sp</code></td><td>stale</td><td>points at a8, A's saved EFLAGS</td></tr>
+<tr><td><code>ticks</code>, <code>A-&gt;cpu_ticks</code></td><td>n, c</td><td>n + 1, c + 1</td></tr>
+<tr><td><code>quantum_left</code></td><td>1</td><td>5 (B's fresh quantum)</td></tr>
+<tr><td><code>switches</code></td><td>s</td><td>s + 1</td></tr>
+<tr><td>CPU registers</td><td>A's</td><td>B's, all of them, including EFLAGS with IF = 1</td></tr>
+<tr><td>A's memory, B's memory</td><td colspan="2">Untouched. Nothing is copied: switching processes means switching which stack <code>esp</code> points into.</td></tr>
+</tbody>
+</table>
+<p>A tick costs a few dozen instructions when nothing is switched, and one <code>ctxsw</code> more when something is. With 100 ticks a second and a 5-tick quantum, two equal-priority hogs swap about 20 times a second. The <code>stats</code> command counts the switches; in one real run that included a sleeping counter, a hog and the shell:</p>
+<pre data-lang="sh">
+kacchiOS&gt; stats
+uptime 4.28 s, 428 ticks, 102 context switches, quantum 5, aging on, 3 processes
+</pre>
+
+<h2>Other ways the same tick can end</h2>
+<dl class="defs">
+  <dt>Quantum left, nobody better</dt>
+  <dd><code>quantum_left</code> is still above 0 after the decrement and no sleeper woke: <code>sched_tick</code> returns without asking the scheduler anything, even if aging just raised a waiting process above A. Unwinding is steps 11 and 12 on A's own stack: <code>popa</code>, <code>iret</code>, and A goes on.</dd>
+  <dt>Quantum used up, but every other READY process has a lower priority</dt>
+  <dd><code>resched</code> keeps A (<code>next-&gt;prio &lt; old-&gt;prio</code>), refills <code>quantum_left</code> and returns without calling <code>ctxsw</code>. This is why a priority-20 hog keeps the CPU from a priority-2 process until aging lifts the latter above 20; the lifted process then wins at the end of the hog's current quantum.</dd>
+  <dt>A sleeper wakes and outranks A</dt>
+  <dd>The sleeper becomes READY in step 5, which sets the local <code>woke</code> flag in <code>sched_tick</code>. With quantum left, <code>sched_tick</code> then calls <code>sched_check_preempt</code>, which calls <code>resched</code> if the sleeper's priority is strictly higher than A's. This is the only way a tick switches before A's quantum is used up. The switch is the same.</dd>
+  <dt>B gave up the CPU voluntarily</dt>
+  <dd>If B was not preempted but called <code>sleep_ms</code>, <code>receive</code>, <code>console_getc</code> or <code>yield</code>, its stack has no interrupt frame. Below <code>ctxsw</code>'s words are <code>resched</code>'s frame and then the frame of, say, <a data-ref="src/scheduler.c#sleep_ticks"></a>. Step 11 returns into that function, and its <code>irq_restore(flags)</code> turns interrupts back on instead of <code>iret</code>.</dd>
+  <dt>A was the null process</dt>
+  <dd>The null process spends its time in <code>hlt</code>. The tick wakes the CPU, and EIP in the interrupt frame points at the instruction after <code>hlt</code>. Everything else is the same; when a sleeper wakes up, the null process is preempted at once because priority 0 loses to everything.</dd>
+</dl>
+
+<div class="callout why"><b>Why there is no "kernel stack"</b><p>In Linux, user processes run in ring 3 and an interrupt switches to a separate kernel stack. kacchiOS runs everything in ring 0, so the CPU keeps using the interrupted process's own stack. That is why A's interrupt frame, the handler's frames and <code>ctxsw</code>'s words all pile up on A's stack, and why every process stack must have room for one interrupt's worth of frames on top of its own use.</p></div>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="interrupts.html">interrupts</a>: the IDT, the PIC remap and the PIT.</li>
+  <li><a href="scheduler.html">scheduler</a>: the full policy, aging, sleeping, the quantum.</li>
+  <li><a href="ctxsw.html">context switch</a>: the 14 instructions of <code>ctxsw</code> in detail.</li>
+  <li><a href="process.html">src/process.c: process manager</a>: how the new process's frame in step 13 is built.</li>
+  <li><a href="boot-sequence.html">Life of a boot</a>: how the first switch, from the null process to the shell, happens.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

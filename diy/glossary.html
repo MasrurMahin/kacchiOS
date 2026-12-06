@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glossary — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Glossary</h1>
+<p class="tagline">The words these pages and the code use, general OS terms and kacchiOS's own, in alphabetical order, each with a pointer to where it lives.</p>
+<p class="hatnote">For the ideas behind the terms, explained step by step, read <a href="concepts.html">OS concepts from zero</a>. Every term here is searchable with <kbd>/</kbd>.</p>
+
+<h2 id="a">A</h2>
+<dl class="defs">
+  <dt id="aging">aging</dt>
+  <dd>Raising the priority of a process the longer it waits, so low-priority work cannot <a href="#starvation">starve</a>. In kacchiOS, <a data-ref="src/scheduler.c#sched_tick"></a> adds <a data-ref="src/scheduler.h#AGING_STEP"></a> (1) to every <code>READY</code> process except pid 0 for each <a data-ref="src/scheduler.h#AGING_INTERVAL"></a> (10) ticks it waits, never above <a data-ref="src/scheduler.h#AGING_CAP"></a> (30). <a data-ref="src/scheduler.c#resched"></a> resets the priority to <code>base_prio</code> when the process is dispatched. A raised priority takes effect at the next scheduling decision; aging alone never cuts a quantum short. Toggled with the <code>aging</code> shell command. See <a href="scheduler.html">scheduler</a>.</dd>
+</dl>
+
+<h2 id="b">B</h2>
+<dl class="defs">
+  <dt id="base-priority">base priority</dt>
+  <dd>The priority a process was created with or given by <code>prio</code>: <code>base_prio</code> in <a data-ref="src/process.h#pcb_t"></a>. The <a href="#effective-priority">effective priority</a> <code>prio</code> starts equal to it and is raised by aging.</dd>
+  <dt id="best-fit">best fit</dt>
+  <dd>An allocation strategy: among all free blocks big enough for the request, take the smallest. Used by <a data-ref="src/memory.c#kmalloc"></a>, which stops early on an exact fit. Compare <a href="#first-fit">first fit</a>. See <a href="memory.html">heap allocator</a>.</dd>
+  <dt id="blocked">BLOCKED</dt>
+  <dd>The state of a process waiting for an event: a message (<a data-ref="src/process.c#receive"></a>) or a typed character (<a data-ref="src/serial.c#console_getc"></a>). It uses no CPU until <a data-ref="src/process.c#send"></a> or <a data-ref="src/serial.c#serial_irq"></a> makes it <code>READY</code>. <a data-ref="src/process.h#pstate_t.PR_BLOCKED"></a>.</dd>
+  <dt id="bss">BSS</dt>
+  <dd>The section of a program holding global variables that start at zero. The file records only its size; <a data-ref="src/boot.S#start"></a> zeroes it, from <a data-ref="src/link.ld#__bss_start"></a> to <a data-ref="src/link.ld#__bss_end"></a>. In kacchiOS it also holds the 16 KB boot stack and the process table. See <a href="boot.html">boot</a>.</dd>
+  <dt id="busy-waiting">busy waiting</dt>
+  <dd>Waiting by checking a condition in a loop, keeping the CPU. kacchiOS does it only for very short waits, such as <a data-ref="src/serial.c#serial_putc"></a> waiting for the UART. The opposite of <a href="#blocked">blocking</a>.</dd>
+</dl>
+
+<h2 id="c">C</h2>
+<dl class="defs">
+  <dt id="callee-saved">callee-saved registers</dt>
+  <dd>Registers a C function must return unchanged: on 32-bit x86, <code>ebx</code>, <code>esi</code>, <code>edi</code> and <code>ebp</code> (plus <code>esp</code>). <code>eax</code>, <code>ecx</code> and <code>edx</code> are caller-saved: a call may destroy them. This is why <a data-ref="src/ctxsw.S#ctxsw"></a>, being an ordinary function call, saves only those four plus <code>eflags</code>.</dd>
+  <dt id="canary">canary (stack canary)</dt>
+  <dd>A known value written at the bottom of each process stack, <a data-ref="src/process.h#STACK_CANARY"></a> (<code>0xDEADBEEF</code>), by <a data-ref="src/process.c#process_create"></a>. If a stack overflows, the canary is overwritten first; <a data-ref="src/process.c#process_stack_ok"></a> checks it and <code>ps</code> prints <code>SMASHED</code>. It detects, it does not prevent.</dd>
+  <dt id="coalescing">coalescing</dt>
+  <dd>Merging a freed heap block with free neighbors into one bigger block, to limit external <a href="#fragmentation">fragmentation</a>. Done by <a data-ref="src/memory.c#release"></a> through <a data-ref="src/memory.c#merge_with_next"></a>, possible in constant time because blocks form a doubly linked list in address order.</dd>
+  <dt id="context-switch">context switch</dt>
+  <dd>Saving the CPU state of the running process and loading that of another, so the CPU continues the other one. In kacchiOS: <a data-ref="src/scheduler.c#resched"></a> decides, <a href="#ctxsw">ctxsw</a> switches. Counted by <a data-ref="src/scheduler.c#switches"></a> (<code>stats</code>).</dd>
+  <dt id="critical-section">critical section</dt>
+  <dd>Code that uses shared data and must not be interleaved with other code using the same data. kacchiOS protects every one by disabling interrupts with <a data-ref="src/interrupt.h#irq_save"></a> / <a data-ref="src/interrupt.h#irq_restore"></a>. See <a href="constraints.html">Constraints and why</a>.</dd>
+  <dt id="ctxsw">ctxsw</dt>
+  <dd>The assembly function <a data-ref="src/ctxsw.S#ctxsw"></a>: push <code>ebp</code>, <code>ebx</code>, <code>esi</code>, <code>edi</code> and <code>eflags</code>, store <code>esp</code> into the old PCB's <code>sp</code>, load the new <code>sp</code>, pop the same registers, <code>ret</code>. The <code>ret</code> continues the new process where it last called <code>ctxsw</code>. See <a href="ctxsw.html">context switch</a>.</dd>
+  <dt id="current">CURRENT, <code>current</code></dt>
+  <dd>The state of the one process that is running (<a data-ref="src/process.h#pstate_t.PR_CURRENT"></a>), and the global pointer to its PCB, <a data-ref="src/process.c#current"></a>.</dd>
+</dl>
+
+<h2 id="d">D</h2>
+<dl class="defs">
+  <dt id="dispatch">dispatch</dt>
+  <dd>Giving the CPU to a chosen process: making it <code>CURRENT</code> and switching to it. The second half of <a data-ref="src/scheduler.c#resched"></a>.</dd>
+</dl>
+
+<h2 id="e">E</h2>
+<dl class="defs">
+  <dt id="effective-priority">effective priority</dt>
+  <dd><code>prio</code> in <a data-ref="src/process.h#pcb_t"></a>: <a href="#base-priority">base priority</a> plus any aging bonus. The scheduler compares only this value.</dd>
+  <dt id="eflags">EFLAGS, IF</dt>
+  <dd>The x86 flags register. Bit 9 (<code>0x200</code>) is IF, the interrupt flag: 1 means hardware interrupts are accepted. <code>cli</code> clears it, <code>sti</code> sets it. <a data-ref="src/interrupt.h#irq_restore"></a> tests <code>0x200</code>; <a data-ref="src/ctxsw.S#ctxsw"></a> saves and restores EFLAGS, so each process keeps its own IF; a new process starts with <code>0x002</code> (IF off, bit 1 always set).</dd>
+  <dt id="eoi">EOI (end of interrupt)</dt>
+  <dd>The command (<code>0x20</code>) a handler sends to the <a href="#pic">PIC</a> to say it has dealt with an IRQ; until then the PIC holds back interrupts of that or lower priority. <a data-ref="src/interrupt.c#pic_eoi"></a>, called by <a data-ref="src/interrupt.c#irq_handler"></a> before it may switch processes.</dd>
+  <dt id="exception">exception</dt>
+  <dd>An interrupt raised by the CPU itself because of the current instruction, vectors 0 to 31: divide by zero (0), invalid opcode (6), general protection (13), page fault (14) and others. Handled by <a data-ref="src/interrupt.c#exception_handler"></a>, which terminates the faulting process. Names in <a data-ref="src/interrupt.c#exception_names"></a>.</dd>
+</dl>
+
+<h2 id="f">F</h2>
+<dl class="defs">
+  <dt id="first-fit">first fit</dt>
+  <dd>Take the first free space big enough. The stack pool uses it: <a data-ref="src/memory.c#stack_alloc"></a> takes the first run of enough consecutive free slots. See <a href="stacks.html">stack allocator</a>.</dd>
+  <dt id="fragmentation">fragmentation</dt>
+  <dd>Free memory that cannot be used. <b>Internal</b>: rounding inside an allocated block (kacchiOS rounds heap requests to 8 bytes and stacks to 4 KB slots). <b>External</b>: free space split into holes too small for a request; reduced by <a href="#coalescing">coalescing</a>.</dd>
+  <dt id="freestanding">freestanding</dt>
+  <dd>C compiled without a hosted environment or C library: <code>-ffreestanding</code> in <a data-ref="src/Makefile#CFLAGS"></a>. See <a href="constraints.html">Constraints and why</a>.</dd>
+</dl>
+
+<h2 id="g">G</h2>
+<dl class="defs">
+  <dt id="gdt">GDT (global descriptor table)</dt>
+  <dd>The x86 table of memory segments. kacchiOS has three entries: the mandatory null descriptor, a code segment (selector <code>0x08</code>) and a data segment (<code>0x10</code>), both base 0 and limit 4 GB, so segmentation has no effect ("flat" model). Built in <a data-ref="src/interrupt.c#interrupts_init"></a>, loaded by <a data-ref="src/isr.S#gdt_flush"></a>. See <a href="interrupts.html">interrupts</a>.</dd>
+</dl>
+
+<h2 id="h">H</h2>
+<dl class="defs">
+  <dt id="heap">heap</dt>
+  <dd>The memory region for dynamic allocation. kacchiOS's is 1 MB (<a data-ref="src/memory.h#HEAP_SIZE"></a>) right after the kernel, managed by <a data-ref="src/memory.c#kmalloc"></a> and <a data-ref="src/memory.c#kfree"></a> as a list of <a data-ref="src/memory.c#block_t"></a> blocks. See <a href="memory.html">heap allocator</a>.</dd>
+  <dt id="hlt">hlt</dt>
+  <dd>The instruction that stops the CPU until the next interrupt. The null process runs it in its loop in <a data-ref="src/kernel.c#kmain"></a>, so an idle system does not burn host CPU.</dd>
+</dl>
+
+<h2 id="i">I</h2>
+<dl class="defs">
+  <dt id="idt">IDT (interrupt descriptor table)</dt>
+  <dd>The table that maps each interrupt <a href="#vector">vector</a> to its handler. kacchiOS fills 48 entries, 32 exceptions and 16 IRQs, as ring-0 interrupt gates (<a data-ref="src/interrupt.c#idt_set"></a>), loaded by <a data-ref="src/isr.S#idt_load"></a>.</dd>
+  <dt id="interrupt-gate">interrupt gate</dt>
+  <dd>The IDT entry type (<code>0x8E</code>) that clears IF when the CPU enters the handler, so handlers are not interrupted themselves.</dd>
+  <dt id="ipc">IPC (inter-process communication)</dt>
+  <dd>Ways for processes to exchange data. kacchiOS offers message passing: <a data-ref="src/process.c#send"></a>, <a data-ref="src/process.c#receive"></a> and <a data-ref="src/process.c#try_receive"></a>. See <a href="ipc.html">message passing</a>.</dd>
+  <dt id="iret">iret</dt>
+  <dd>"Interrupt return": pops <code>eip</code>, <code>cs</code> and <code>eflags</code> that the CPU pushed on entry, resuming the interrupted code. Ends every stub in <a data-ref="src/isr.S"></a>.</dd>
+  <dt id="irq">IRQ (interrupt request)</dt>
+  <dd>A hardware interrupt line, numbered 0 to 15 on the PC's two PICs. kacchiOS unmasks only IRQ 0 (timer) and IRQ 4 (COM1) in <a data-ref="src/interrupt.c#pic_remap"></a>, and remaps them to vectors 32 to 47. Handled by <a data-ref="src/interrupt.c#irq_handler"></a>.</dd>
+  <dt id="isr">ISR (interrupt service routine)</dt>
+  <dd>The code that runs for an interrupt. In kacchiOS each vector has a small assembly stub (<code>isrN</code>, <code>irqN</code>, generated by the macros <a data-ref="src/isr.S#ISR_NOERR"></a>, <a data-ref="src/isr.S#ISR_ERR"></a> and <a data-ref="src/isr.S#IRQ"></a>) that saves registers with <code>pusha</code> and calls a C handler.</dd>
+</dl>
+
+<h2 id="k">K</h2>
+<dl class="defs">
+  <dt id="kernel">kernel</dt>
+  <dd>The core of the OS, running with full hardware control. In kacchiOS the kernel is all of <code>src/</code>, built into <code>kernel.elf</code>, entered at <a data-ref="src/kernel.c#kmain"></a>.</dd>
+  <dt id="kmalloc">kmalloc, kfree</dt>
+  <dd>The kernel's <code>malloc</code> and <code>free</code>: <a data-ref="src/memory.c#kmalloc"></a> (best fit, split, 8-byte aligned, records the owner pid) and <a data-ref="src/memory.c#kfree"></a> (validates, coalesces). <a data-ref="src/memory.c#kfree_all"></a> frees every block a process still owns when it is reaped.</dd>
+  <dt id="kprintf">kprintf</dt>
+  <dd>The kernel's <code>printf</code>, writing to COM1 with interrupts off for the whole call: <a data-ref="src/serial.c#kprintf"></a>.</dd>
+</dl>
+
+<h2 id="m">M</h2>
+<dl class="defs">
+  <dt id="message-queue">message queue</dt>
+  <dd>The circular buffer of up to <a data-ref="src/process.h#MSGQ_LEN"></a> (8) <a data-ref="src/process.h#message_t"></a> values in each PCB (<code>msgq</code>, <code>msg_head</code>, <code>msg_count</code>). Each message is a 32-bit value plus the sender's pid.</dd>
+  <dt id="multiboot">Multiboot</dt>
+  <dd>A standard that lets a bootloader (GRUB, or QEMU's <code>-kernel</code> option) load a kernel. The kernel declares itself with a 12-byte header: magic <code>0x1BADB002</code>, flags, checksum. kacchiOS's is at the top of <a data-ref="src/boot.S"></a>, placed first in <code>.text</code> by <a data-ref="src/link.ld"></a>. See <a href="boot.html">boot</a>.</dd>
+</dl>
+
+<h2 id="n">N</h2>
+<dl class="defs">
+  <dt id="null-process">null process</dt>
+  <dd>Pid 0, priority 0: the code of <a data-ref="src/kernel.c#kmain"></a>, which becomes a process in <a data-ref="src/process.c#process_init"></a>. It runs only when nothing else is ready, reaps terminated processes and halts. It can never block, so the scheduler always has something to run. See <a href="kernel-shell.html">kmain and shell</a>.</dd>
+</dl>
+
+<h2 id="p">P</h2>
+<dl class="defs">
+  <dt id="pcb">PCB (process control block)</dt>
+  <dd>Everything the kernel knows about one process: <a data-ref="src/process.h#pcb_t"></a>. Pid, state, name, saved stack pointer, stack, entry function, priorities, tick counters and message queue. See <a href="process.html">process manager</a>.</dd>
+  <dt id="pic">PIC (programmable interrupt controller)</dt>
+  <dd>The 8259 chip (two of them, master and slave) that collects device interrupts and passes them to the CPU. <a data-ref="src/interrupt.c#pic_remap"></a> reprograms it so IRQs do not collide with CPU exceptions.</dd>
+  <dt id="pid">pid (process ID)</dt>
+  <dd>A process's number, equal to its index in <a data-ref="src/process.c#proctab"></a> (0 to 15). Returned by <a data-ref="src/process.c#getpid"></a>.</dd>
+  <dt id="pit">PIT (programmable interval timer)</dt>
+  <dd>The 8253/8254 timer chip, counting at 1,193,182 Hz. <a data-ref="src/interrupt.c#pit_init"></a> sets the divisor to 1193182 / 100 so it raises IRQ 0 one hundred times per second (<a data-ref="src/interrupt.h#TICK_HZ"></a>).</dd>
+  <dt id="preemption">preemption</dt>
+  <dd>Taking the CPU from a running process without its cooperation. In kacchiOS it happens in the timer handler when the quantum runs out (<a data-ref="src/scheduler.c#sched_tick"></a>), or whenever a process of strictly higher priority is woken: by a message, by input, or by the timer ending its sleep (<a data-ref="src/scheduler.c#sched_check_preempt"></a>). Aging does not preempt by itself.</dd>
+  <dt id="priority">priority</dt>
+  <dd>A number from 1 to 31 (<a data-ref="src/process.h#PRIO_MAX"></a>) that decides who runs; higher wins. 0 (<a data-ref="src/process.h#PRIO_MIN"></a>) is reserved for the null process; the shell has 31; demos default to 10.</dd>
+  <dt id="process-table">process table</dt>
+  <dd>The array of all PCBs, <a data-ref="src/process.c#proctab"></a>, with <a data-ref="src/process.h#NPROC"></a> = 16 entries. A <code>PR_FREE</code> entry is unused.</dd>
+</dl>
+
+<h2 id="q">Q</h2>
+<dl class="defs">
+  <dt id="qemu">QEMU</dt>
+  <dd>The emulator that plays the PC. <a data-ref="src/Makefile#run"></a> starts it with the kernel, 64 MB of RAM and COM1 connected to the terminal.</dd>
+  <dt id="quantum">quantum (time slice)</dt>
+  <dd>The longest time a process may run before another of equal priority gets a turn. In kacchiOS a number of ticks: <a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a> = 5 (50 ms), changeable with <a data-ref="src/scheduler.c#sched_set_quantum"></a> (shell: <code>quantum N</code>, 1 to 1000). The remaining part is <a data-ref="src/scheduler.c#quantum_left"></a>.</dd>
+</dl>
+
+<h2 id="r">R</h2>
+<dl class="defs">
+  <dt id="race-condition">race condition</dt>
+  <dd>A bug where the result depends on the exact timing of two flows of execution that use the same data. Prevented in kacchiOS by making each <a href="#critical-section">critical section</a> run with interrupts off.</dd>
+  <dt id="ready">READY</dt>
+  <dd>Able to run, waiting for the CPU (<a data-ref="src/process.h#pstate_t.PR_READY"></a>). There is no separate ready queue: <a data-ref="src/scheduler.c#pick_next"></a> scans the table for <code>READY</code> entries.</dd>
+  <dt id="reaping">reaping</dt>
+  <dd>Freeing what a <code>TERMINATED</code> process left behind (stack, heap blocks, queued messages) and returning its table slot to <code>FREE</code>: <a data-ref="src/process.c#process_reap"></a>. Deferred because a process cannot free the stack it runs on.</dd>
+  <dt id="resched">resched</dt>
+  <dd>The scheduler: <a data-ref="src/scheduler.c#resched"></a>. Picks the highest-priority ready process, keeps the current one if it still outranks it, otherwise dispatches the new one and calls <code>ctxsw</code>. Must be called with interrupts off.</dd>
+  <dt id="ring-0">ring 0</dt>
+  <dd>The most privileged x86 mode, where every instruction and every address is allowed. All of kacchiOS, processes included, runs in ring 0.</dd>
+  <dt id="round-robin">round robin</dt>
+  <dd>Taking turns in a fixed circular order, one quantum each. kacchiOS applies it among processes of equal priority: <a data-ref="src/scheduler.c#pick_next"></a> starts its scan after the current pid and only replaces its pick for a strictly higher priority, so the next equal one in pid order wins.</dd>
+</dl>
+
+<h2 id="s">S</h2>
+<dl class="defs">
+  <dt id="segment-selector">segment selector</dt>
+  <dd>The value in a segment register (<code>cs</code>, <code>ds</code>, …): an offset into the GDT. kacchiOS uses <code>0x08</code> for code and <code>0x10</code> for data; <a data-ref="src/isr.S#gdt_flush"></a> loads them, using a far jump for <code>cs</code>.</dd>
+  <dt id="serial-port">serial port, COM1</dt>
+  <dd>The PC's first serial port, at I/O port <code>0x3F8</code> (<a data-ref="src/serial.c#COM1"></a>). kacchiOS's only console: QEMU connects it to the terminal. See <a href="serial.html">serial console</a>.</dd>
+  <dt id="sleeping">SLEEPING</dt>
+  <dd>Waiting for a number of ticks to pass (<a data-ref="src/process.h#pstate_t.PR_SLEEPING"></a>). Entered by <a data-ref="src/scheduler.c#sleep_ticks"></a> or <a data-ref="src/scheduler.c#sleep_ms"></a>; <a data-ref="src/scheduler.c#sched_tick"></a> counts <code>sleep_ticks</code> down and makes the process <code>READY</code> at zero.</dd>
+  <dt id="stack">stack</dt>
+  <dd>Memory used last-in first-out for return addresses, saved registers and local variables; on x86 it grows down and <code>esp</code> points at its top. Every process has its own; pid 0 uses the boot stack in <a data-ref="src/boot.S"></a>.</dd>
+  <dt id="stack-slot">stack slot</dt>
+  <dd>One 4 KB unit of the stack pool (<a data-ref="src/memory.h#STACK_SLOT_SIZE"></a>, 64 of them). A stack is a run of consecutive slots, tracked in <a data-ref="src/memory.c#slot_run"></a>. See <a href="stacks.html">stack allocator</a>.</dd>
+  <dt id="starvation">starvation</dt>
+  <dd>A ready process never getting the CPU because others always outrank it. Prevented by <a href="#aging">aging</a>; <code>run aging</code> demonstrates it.</dd>
+  <dt id="syserr">SYSERR, OK</dt>
+  <dd>The return codes of kernel functions, -1 and 0, as in XINU (<a data-ref="src/types.h#SYSERR"></a>, <a data-ref="src/types.h#OK"></a>).</dd>
+</dl>
+
+<h2 id="t">T</h2>
+<dl class="defs">
+  <dt id="terminated">TERMINATED</dt>
+  <dd>Finished, but not yet reaped (<a data-ref="src/process.h#pstate_t.PR_TERMINATED"></a>). Reached by <a data-ref="src/process.c#process_exit"></a>, <a data-ref="src/process.c#process_kill"></a> or a CPU exception.</dd>
+  <dt id="tick">tick</dt>
+  <dd>One timer interrupt, every 10 ms. The kernel's unit of time: quantum, sleeping, aging and CPU usage are all counted in ticks. Total since boot: <a data-ref="src/scheduler.c#ticks"></a>. See <a href="life-of-a-tick.html">Life of a timer tick</a>.</dd>
+</dl>
+
+<h2 id="u">U</h2>
+<dl class="defs">
+  <dt id="uart">UART</dt>
+  <dd>Universal asynchronous receiver-transmitter: the chip behind a serial port (a 16550 on the PC). Its registers sit at <code>0x3F8</code> to <code>0x3FF</code>; <a data-ref="src/serial.c#serial_init"></a> sets 38400 baud, 8N1, FIFOs on, and <a data-ref="src/serial.c#serial_enable_rx_irq"></a> asks it to interrupt on received data.</dd>
+</dl>
+
+<h2 id="v">V</h2>
+<dl class="defs">
+  <dt id="vector">vector</dt>
+  <dd>The number (0 to 255) that identifies an interrupt and indexes the IDT. kacchiOS uses 0 to 31 for exceptions and 32 to 47 for IRQ 0 to 15.</dd>
+  <dt id="volatile">volatile</dt>
+  <dd>A C qualifier telling the compiler a variable may change behind its back, so it must be re-read every time. Used for <a data-ref="src/scheduler.c#ticks"></a> and <code>cpu_ticks</code>, which the timer interrupt changes.</dd>
+</dl>
+
+<h2 id="y">Y</h2>
+<dl class="defs">
+  <dt id="yield">yield</dt>
+  <dd>Give up the CPU voluntarily: <a data-ref="src/scheduler.c#yield"></a> calls <code>resched</code>, which switches to another process of equal or higher priority if there is one, and otherwise returns at once.</dd>
+</dl>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="concepts.html">OS concepts from zero</a></li>
+  <li><a href="architecture.html">Architecture</a></li>
+  <li><a href="items.html">All indexed items</a></li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

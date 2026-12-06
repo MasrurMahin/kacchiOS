@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>context switch — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/ctxsw.S: context switch</h1>
+<p class="tagline">Fourteen instructions that save one process's registers on its own stack, switch the stack pointer, and restore another process's registers from its stack.</p>
+
+<aside class="infobox" data-file="src/ctxsw.S" data-title="ctxsw" data-context="called only by resched() in scheduler.c">
+  <span data-row="Prototype"><a data-ref="src/scheduler.h#ctxsw"></a>: <code>void ctxsw(uint32_t** old_sp, uint32_t* new_sp)</code></span>
+  <span data-row="Saves">ebp, ebx, esi, edi, EFLAGS (+ the return address pushed by <code>call</code>)</span>
+  <span data-row="Frame built by"><a data-ref="src/process.c#process_create"></a> for new processes</span>
+  <span data-row="Tests">every scheduling run in <a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a></span>
+</aside>
+
+<p class="lead">A <em>context</em> is everything a process needs to continue as if it had never been interrupted: its registers, including the instruction pointer and the stack pointer. kacchiOS keeps all of it on the process's own stack, so the <a data-ref="src/process.h#pcb_t"></a> needs a single field, <code>sp</code>. Switching processes is therefore switching stacks: push the registers that matter, store <code>esp</code> in the old PCB, load <code>esp</code> from the new PCB, pop the registers in reverse. <a data-ref="src/scheduler.c#resched"></a> is the only caller.</p>
+
+<h2 id="source">The whole file</h2>
+<pre data-src="src/ctxsw.S"></pre>
+
+<h2 id="cdecl">What the C calling convention promises</h2>
+<p>kacchiOS is compiled by GCC for 32-bit x86 with the <b>cdecl</b> convention (the System V i386 ABI). Two of its rules decide what <code>ctxsw</code> must save.</p>
+<p><b>Arguments are on the stack.</b> The caller pushes them right to left, then <code>call</code> pushes the return address. On entry to <code>ctxsw</code>:</p>
+<table>
+  <thead><tr><th>Address</th><th>Contents</th></tr></thead>
+  <tbody>
+    <tr><td><code>8(%esp)</code></td><td><code>new_sp</code>: the saved stack pointer of the next process (<code>next-&gt;sp</code>)</td></tr>
+    <tr><td><code>4(%esp)</code></td><td><code>old_sp</code>: where to store this process's stack pointer (<code>&amp;old-&gt;sp</code>)</td></tr>
+    <tr><td><code>0(%esp)</code></td><td>return address: the instruction in <code>resched</code> after the <code>call</code></td></tr>
+  </tbody>
+</table>
+<p><b>Registers are split into two groups.</b></p>
+<dl class="defs">
+  <dt>Caller-saved: eax, ecx, edx (and the flags' arithmetic bits)</dt>
+  <dd>Any function may destroy them. A caller that needs their values after a call saves them itself, before the call. So the compiled <code>resched</code> holds nothing it still needs in these registers when it calls <code>ctxsw</code>, and <code>ctxsw</code> may freely use <code>eax</code> as scratch.</dd>
+  <dt>Callee-saved: ebx, esi, edi, ebp (and esp)</dt>
+  <dd>A function must return with these unchanged. The compiler relies on this: with <code>-O2</code>, <code>resched</code> may keep a local such as <code>old</code> in <code>ebx</code> across the call. When <code>ctxsw</code> eventually returns to this process, those four must hold exactly what they held at the call. That is why they are pushed.</dd>
+</dl>
+<p>Everything else is either the same for every process or kept somewhere else:</p>
+<ul>
+  <li><b>eip</b> is already saved: it is the return address that <code>call ctxsw</code> pushed. The final <code>ret</code> pops it.</li>
+  <li><b>esp</b> is saved in the PCB (<code>*old_sp</code>) and restored from <code>new_sp</code>.</li>
+  <li><b>Segment registers</b> (cs, ds, es, fs, gs, ss) hold the same flat selectors, 0x08 and 0x10, for every process: all processes run in ring 0 in one address space (see <a href="interrupts.html">interrupts</a> for the GDT). Nothing to switch.</li>
+  <li><b>FPU/SSE state</b> is not saved. The kernel contains no floating-point code.</li>
+  <li><b>EFLAGS</b> is saved too, with <code>pushfl</code>/<code>popfl</code>; see <a href="#eflags">below</a>.</li>
+</ul>
+
+<h2 id="walk">Instruction by instruction</h2>
+<table>
+  <thead><tr><th>Instruction</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>pushl %ebp</code> … <code>pushl %edi</code></td><td>Save the four callee-saved registers on the old process's stack. 16 bytes.</td></tr>
+    <tr><td><code>pushfl</code></td><td>Save EFLAGS. Now 20 bytes have been pushed, so the return address is at <code>20(%esp)</code>, <code>old_sp</code> at <code>24(%esp)</code>, <code>new_sp</code> at <code>28(%esp)</code>: the offsets in the file comment.</td></tr>
+    <tr><td><code>movl 24(%esp), %eax</code></td><td><code>eax = old_sp</code>, the address of <code>old-&gt;sp</code>.</td></tr>
+    <tr><td><code>movl %esp, (%eax)</code></td><td><code>old-&gt;sp = esp</code>. It points at the saved EFLAGS: the whole context sits just above it.</td></tr>
+    <tr><td><code>movl 28(%esp), %esp</code></td><td>The switch. The source operand <code>28(%esp)</code> is read using the <em>old</em> <code>esp</code>, then <code>esp</code> becomes <code>new_sp</code>. From here on every stack access is on the new process's stack.</td></tr>
+    <tr><td><code>popfl</code>, <code>popl %edi</code> … <code>popl %ebp</code></td><td>Restore the new process's EFLAGS and callee-saved registers, in the reverse order of the pushes.</td></tr>
+    <tr><td><code>ret</code></td><td>Pop the new process's return address and jump there.</td></tr>
+  </tbody>
+</table>
+<div class="callout warn"><b>Read new_sp before the stack changes</b><p><code>new_sp</code> lives on the <em>old</em> stack, at <code>28(%esp)</code>. After <code>esp</code> is replaced, <code>28(%esp)</code> means a slot on the new stack, which holds something else entirely. The code gets away with no extra register because a single <code>movl 28(%esp), %esp</code> computes the source address before it writes the destination. Likewise <code>*old_sp</code> must be written <em>after</em> all five pushes, or the saved stack pointer would not cover the saved registers.</p></div>
+
+<h2 id="picture">The two stacks</h2>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 880 420" role="img" aria-label="The two stacks before and after ctxsw switches the stack pointer">
+  <defs><marker id="cx-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text class="title" x="10" y="24">1. After pushfl: still on A's stack</text>
+  <text class="title" x="70" y="58">A (old, running)</text>
+  <rect class="box" x="70" y="70" width="150" height="26"/>
+  <text class="mono" x="78" y="87">… resched() frame</text>
+  <rect class="box ctx" x="70" y="96" width="150" height="26"/>
+  <text class="mono" x="78" y="113">new_sp</text>
+  <rect class="box ctx" x="70" y="122" width="150" height="26"/>
+  <text class="mono" x="78" y="139">old_sp</text>
+  <rect class="box ctx" x="70" y="148" width="150" height="26"/>
+  <text class="mono" x="78" y="165">ret → resched()</text>
+  <rect class="box ctx" x="70" y="174" width="150" height="26"/>
+  <text class="mono" x="78" y="191">ebp</text>
+  <rect class="box ctx" x="70" y="200" width="150" height="26"/>
+  <text class="mono" x="78" y="217">ebx</text>
+  <rect class="box ctx" x="70" y="226" width="150" height="26"/>
+  <text class="mono" x="78" y="243">esi</text>
+  <rect class="box ctx" x="70" y="252" width="150" height="26"/>
+  <text class="mono" x="78" y="269">edi</text>
+  <rect class="box ctx" x="70" y="278" width="150" height="26"/>
+  <text class="mono" x="78" y="295">eflags</text>
+  <text class="title" x="260" y="58">B (frozen)</text>
+  <rect class="box" x="260" y="70" width="150" height="26"/>
+  <text class="mono" x="268" y="87">… resched() frame</text>
+  <rect class="box" x="260" y="96" width="150" height="26"/>
+  <text class="mono" x="268" y="113">new_sp</text>
+  <rect class="box" x="260" y="122" width="150" height="26"/>
+  <text class="mono" x="268" y="139">old_sp</text>
+  <rect class="box" x="260" y="148" width="150" height="26"/>
+  <text class="mono" x="268" y="165">ret → resched()</text>
+  <rect class="box" x="260" y="174" width="150" height="26"/>
+  <text class="mono" x="268" y="191">ebp</text>
+  <rect class="box" x="260" y="200" width="150" height="26"/>
+  <text class="mono" x="268" y="217">ebx</text>
+  <rect class="box" x="260" y="226" width="150" height="26"/>
+  <text class="mono" x="268" y="243">esi</text>
+  <rect class="box" x="260" y="252" width="150" height="26"/>
+  <text class="mono" x="268" y="269">edi</text>
+  <rect class="box" x="260" y="278" width="150" height="26"/>
+  <text class="mono" x="268" y="295">eflags</text>
+  <text class="mono" x="22" y="295">esp</text>
+  <path class="wire" d="M56,291 L68,291" marker-end="url(#cx-ah)"/>
+  <rect class="box ext" x="90" y="340" width="110" height="34" rx="6"/>
+  <text class="mono" x="110" y="362">A-&gt;sp</text>
+  <path class="wire dash" d="M145,340 L145,306" marker-end="url(#cx-ah)"/>
+  <rect class="box ext" x="280" y="340" width="110" height="34" rx="6"/>
+  <text class="mono" x="300" y="362">B-&gt;sp</text>
+  <path class="wire dash" d="M335,340 L335,306" marker-end="url(#cx-ah)"/>
+  <text class="title" x="460" y="24">2. After movl 28(%esp), %esp: on B's stack</text>
+  <text class="title" x="520" y="58">A (now frozen)</text>
+  <rect class="box" x="520" y="70" width="150" height="26"/>
+  <text class="mono" x="528" y="87">… resched() frame</text>
+  <rect class="box" x="520" y="96" width="150" height="26"/>
+  <text class="mono" x="528" y="113">new_sp</text>
+  <rect class="box" x="520" y="122" width="150" height="26"/>
+  <text class="mono" x="528" y="139">old_sp</text>
+  <rect class="box" x="520" y="148" width="150" height="26"/>
+  <text class="mono" x="528" y="165">ret → resched()</text>
+  <rect class="box" x="520" y="174" width="150" height="26"/>
+  <text class="mono" x="528" y="191">ebp</text>
+  <rect class="box" x="520" y="200" width="150" height="26"/>
+  <text class="mono" x="528" y="217">ebx</text>
+  <rect class="box" x="520" y="226" width="150" height="26"/>
+  <text class="mono" x="528" y="243">esi</text>
+  <rect class="box" x="520" y="252" width="150" height="26"/>
+  <text class="mono" x="528" y="269">edi</text>
+  <rect class="box" x="520" y="278" width="150" height="26"/>
+  <text class="mono" x="528" y="295">eflags</text>
+  <text class="title" x="710" y="58">B (now running)</text>
+  <rect class="box" x="710" y="70" width="150" height="26"/>
+  <text class="mono" x="718" y="87">… resched() frame</text>
+  <rect class="box ctx" x="710" y="96" width="150" height="26"/>
+  <text class="mono" x="718" y="113">new_sp</text>
+  <rect class="box ctx" x="710" y="122" width="150" height="26"/>
+  <text class="mono" x="718" y="139">old_sp</text>
+  <rect class="box ctx" x="710" y="148" width="150" height="26"/>
+  <text class="mono" x="718" y="165">ret → resched()</text>
+  <rect class="box ctx" x="710" y="174" width="150" height="26"/>
+  <text class="mono" x="718" y="191">ebp</text>
+  <rect class="box ctx" x="710" y="200" width="150" height="26"/>
+  <text class="mono" x="718" y="217">ebx</text>
+  <rect class="box ctx" x="710" y="226" width="150" height="26"/>
+  <text class="mono" x="718" y="243">esi</text>
+  <rect class="box ctx" x="710" y="252" width="150" height="26"/>
+  <text class="mono" x="718" y="269">edi</text>
+  <rect class="box ctx" x="710" y="278" width="150" height="26"/>
+  <text class="mono" x="718" y="295">eflags</text>
+  <text class="mono" x="662" y="295">esp</text>
+  <path class="wire" d="M696,291 L708,291" marker-end="url(#cx-ah)"/>
+  <rect class="box ext" x="540" y="340" width="110" height="34" rx="6"/>
+  <text class="mono" x="560" y="362">A-&gt;sp</text>
+  <path class="wire dash" d="M595,340 L595,306" marker-end="url(#cx-ah)"/>
+  <rect class="box ext" x="730" y="340" width="110" height="34" rx="6"/>
+  <text class="mono" x="750" y="362">B-&gt;sp</text>
+  <path class="wire dash" d="M785,340 L785,306" marker-end="url(#cx-ah)"/>
+  <text class="small" x="10" y="404">Higher addresses at the top; each cell is 4 bytes. A-&gt;sp was just written by movl %esp, (%eax). B-&gt;sp was written the last time B called ctxsw.</text>
+</svg>
+</div>
+<figcaption>Left: A has called <code>ctxsw(&amp;A-&gt;sp, B-&gt;sp)</code>, pushed its registers and stored <code>esp</code> in <code>A-&gt;sp</code>. Right: one instruction later <code>esp</code> points into B's stack, at the frame B left there when it called <code>ctxsw</code> earlier. The pops and <code>ret</code> then consume B's frame, and B continues inside its own old <code>resched</code> call. A's frame stays where it is until some later <code>ctxsw</code> loads <code>A-&gt;sp</code>.</figcaption>
+</figure>
+
+<h2 id="returns">Two ways a switch "returns"</h2>
+<p>The final <code>ret</code> never returns to the caller that called this <code>ctxsw</code>. It returns into whatever return address sits on the new stack. There are two kinds of new stack.</p>
+
+<h3>1. A process that ran before</h3>
+<p>Every process that is READY (or BLOCKED or SLEEPING) and has run at least once stopped inside <code>ctxsw</code>, called from <code>resched</code>. Its frame looks exactly like A's in the picture. <code>ret</code> lands in <code>resched</code> right after the <code>call</code>, at the comment "We get here only when <code>old</code> is scheduled again later". From there it returns to whoever called <code>resched</code> for that process, long ago:</p>
+<ul>
+  <li><a data-ref="src/scheduler.c#yield"></a>, <a data-ref="src/scheduler.c#sleep_ticks"></a>, <a data-ref="src/process.c#receive"></a> or <a data-ref="src/serial.c#console_getc"></a>: the process continues after its voluntary wait, and the <code>irq_restore(flags)</code> there re-enables interrupts if they were on before.</li>
+  <li><a data-ref="src/scheduler.c#sched_tick"></a> via <a data-ref="src/interrupt.c#irq_handler"></a>: the process was preempted by the timer. Under the C frames its stack still holds what <code>pusha</code> and the CPU saved on interrupt entry (<code>int_frame_t</code>-style). Returning unwinds <code>sched_tick</code> and <code>irq_handler</code>, then the IRQ stub in <a href="source.html#src/isr.S">isr.S</a> does <code>popa</code> and <code>iret</code>, which restores <code>eip</code>, <code>cs</code> and EFLAGS (with IF = 1) exactly as they were when the tick arrived. The process never notices.</li>
+</ul>
+
+<h3>2. A brand-new process</h3>
+<p>A process that has never run has no earlier <code>ctxsw</code> call to return into. <a data-ref="src/process.c#process_create"></a> fakes one by writing the frame that <code>ctxsw</code> expects at the top of the new stack:</p>
+<pre data-src="src/process.c#L89-L99" data-caption="<code>process_create</code>: the initial frame"></pre>
+<table>
+  <thead><tr><th>Offset from <code>p-&gt;sp</code></th><th>Value</th><th>Consumed by</th></tr></thead>
+  <tbody>
+    <tr><td>+24</td><td><code>0</code></td><td>nobody: it is where <code>proc_bootstrap</code>'s own return address would be</td></tr>
+    <tr><td>+20</td><td><code>proc_bootstrap</code></td><td><code>ret</code></td></tr>
+    <tr><td>+16 … +4</td><td><code>0</code> (ebp, ebx, esi, edi)</td><td><code>popl</code> ×4</td></tr>
+    <tr><td>+0</td><td><code>0x002</code></td><td><code>popfl</code></td></tr>
+  </tbody>
+</table>
+<p>So the first switch to the process pops zeros into the registers and "returns" into <a data-ref="src/process.c#proc_bootstrap"></a>, which enables interrupts and calls the entry function. If the entry function returns, <code>proc_bootstrap</code> calls <a data-ref="src/process.c#process_exit"></a>, which never returns, so the fake return address 0 is never used. It is there so that <code>proc_bootstrap</code> starts with the stack layout of a normally called function.</p>
+<pre data-src="src/process.c#proc_bootstrap"></pre>
+
+<h2 id="eflags">Why EFLAGS is saved</h2>
+<p>EFLAGS holds the interrupt-enable flag IF (bit 9, mask <code>0x200</code>), the direction flag DF and the arithmetic flags. Saving it makes the flags part of each process's context, so <code>ctxsw</code> returns to a process with the same flags it called <code>ctxsw</code> with.</p>
+<p>In the current code that value always has IF = 0: <code>resched</code> must run with interrupts off, and every path to it disables them (<a data-ref="src/interrupt.h#irq_save"></a> in the voluntary paths; interrupt gates, which clear IF, in the timer and exception paths). Each process's real "interrupts on" state is restored later, by its own code: <code>irq_restore(flags)</code> with the <code>flags</code> that process saved on its own stack, <code>iret</code> after a timer preemption, or <code>irq_enable()</code> in <code>proc_bootstrap</code>.</p>
+<p>The initial value <code>0x002</code> for a new process follows the same rule: bit 1 is reserved and always reads 1, IF is 0, so the new process starts with interrupts off and cannot be preempted before <code>proc_bootstrap</code> has started. It also starts with DF = 0, which the C ABI requires on function entry.</p>
+<div class="callout tip"><b>Viva answer in one line</b><p>Only ebp, ebx, esi and edi need saving because cdecl lets any call destroy eax, ecx and edx; eip is the return address already on the stack; esp goes into the PCB; segment registers are identical for all processes; EFLAGS is saved so each process gets back its own flags, which makes the interrupts-off state across the switch explicit.</p></div>
+
+<h2 id="why-asm">Why it has to be assembly</h2>
+<ul>
+  <li><b>C cannot name the stack pointer.</b> There is no C statement for "from now on, use this other stack". Changing <code>esp</code> under a compiled function also breaks that function's own frame: its locals and saved registers are addressed relative to <code>esp</code> or <code>ebp</code>.</li>
+  <li><b>The compiler chooses registers.</b> A C function cannot guarantee which registers it pushes, in what order, or that it pushes nothing else. <code>ctxsw</code>'s frame must match, byte for byte, the frame that <code>process_create</code> builds and that every earlier <code>ctxsw</code> left behind.</li>
+  <li><b>EFLAGS has no C access</b> either; <code>pushfl</code>/<code>popfl</code> are instructions.</li>
+</ul>
+<p>GCC inline assembly could express it inside a C file, but a separate 14-instruction <code>.S</code> file with a plain cdecl entry point is easier to read and cannot be rearranged by the optimizer. The <a href="source.html#src/Makefile">Makefile</a> assembles it with <code>as --32</code>.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="scheduler.html">src/scheduler.c: scheduler</a>: when and why <code>resched</code> calls <code>ctxsw</code>.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a>: a full preemption, including the interrupt frame under the <code>ctxsw</code> frame.</li>
+  <li><a href="process.html">process manager</a>: <code>process_create</code>, <code>proc_bootstrap</code>, <code>process_exit</code>.</li>
+  <li><a href="stacks.html">stack allocator</a>: where process stacks come from.</li>
+  <li><a href="interrupts.html">interrupts</a>: the GDT selectors and the IRQ stubs in <code>isr.S</code>.</li>
+  <li><a href="viva.html">Viva questions</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

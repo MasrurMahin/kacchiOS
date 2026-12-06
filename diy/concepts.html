@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OS concepts from zero — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>OS concepts from zero</h1>
+<p class="tagline">Every idea the rest of these pages use, explained from the beginning with almost no code, each one ending with where it lives in kacchiOS.</p>
+<p class="hatnote">Words in this page are also defined, briefly, in the <a href="glossary.html">Glossary</a>. Once you have read this page, go on to <a href="architecture.html">Architecture</a>.</p>
+
+<p class="lead">You do not need to know anything about operating systems to read this page. You need to know a little C: what a function, a pointer and a <code>struct</code> are. Each section explains one idea in general terms, then ends with a line <b>In kacchiOS:</b> that points at the code and the page where that idea is implemented. Read the sections in order; later ones build on earlier ones.</p>
+
+<h2 id="os">What an operating system is</h2>
+<p>A computer, by itself, only runs instructions one after another. It has no idea what a "program", a "file" or a "user" is. An <b>operating system</b> (OS) is the software that runs first, takes charge of the hardware, and lets other programs share it safely. It does three jobs that every OS, from Linux to kacchiOS, has in common:</p>
+<ul>
+  <li><b>Manage memory:</b> decide which part of RAM each piece of work may use, hand memory out, and take it back.</li>
+  <li><b>Manage processes:</b> keep track of every program that is running, start them and end them.</li>
+  <li><b>Schedule:</b> there is usually one processor, so decide which process uses it right now, and switch between them so fast that they seem to run at once.</li>
+</ul>
+<p>The <b>kernel</b> is the core of the OS: the part that runs with full control of the hardware and does those three jobs. Shells, editors and compilers are programs that run <em>on</em> the kernel. In a small system like kacchiOS the kernel is the whole OS; even the shell is just a process the kernel starts.</p>
+<p><b>In kacchiOS:</b> the kernel starts in <a data-ref="src/kernel.c#kmain"></a>, which initializes each manager in turn and then starts the shell. The memory manager is <a data-ref="src/memory.c"></a>, the process manager <a data-ref="src/process.c"></a>, the scheduler <a data-ref="src/scheduler.c"></a>. See <a href="architecture.html">Architecture</a>.</p>
+
+<h2 id="bare-metal">Bare metal and hosted code</h2>
+<p>A normal C program is <b>hosted</b>: it runs on top of an OS. When it calls <code>printf</code> or <code>malloc</code>, those functions come from the C library (<b>libc</b>), and libc in turn asks the OS to do the real work. Nothing of that exists when you <em>are</em> the OS. Code that runs directly on the hardware, with nothing underneath, runs on <b>bare metal</b>. It cannot call <code>printf</code>, because there is no libc and no screen driver; it has to write characters to a hardware device itself. It cannot call <code>malloc</code>, because the thing that would answer is the code you are writing.</p>
+<p>The C compiler must be told about this, or it will assume a libc exists. GCC calls this mode <b>freestanding</b>.</p>
+<p><b>In kacchiOS:</b> the Makefile's <a data-ref="src/Makefile#CFLAGS"></a> say <code>-ffreestanding -nostdinc -fno-builtin</code>. The kernel brings its own <a data-ref="src/string.c#memset"></a>, <a data-ref="src/string.c#strcmp"></a> and <a data-ref="src/serial.c#kprintf"></a>, and talks to hardware with <a data-ref="src/io.h#outb"></a> and <a data-ref="src/io.h#inb"></a>. QEMU, an emulator, plays the part of the bare PC. See <a href="constraints.html">Constraints and why</a> and <a href="lib.html">string and port I/O helpers</a>.</p>
+
+<h2 id="cpu">The CPU and its registers</h2>
+<p>The <b>CPU</b> (processor) executes machine instructions. It keeps a handful of very fast storage cells inside itself, called <b>registers</b>. Every instruction works on registers and memory. On the 32-bit x86 processors kacchiOS targets, each register holds 32 bits (4 bytes). The ones these pages mention:</p>
+<table>
+  <tr><th>Register</th><th>What it holds</th></tr>
+  <tr><td><code>eax</code>, <code>ebx</code>, <code>ecx</code>, <code>edx</code>, <code>esi</code>, <code>edi</code></td><td>General-purpose registers: values the code is working on. A C function returns its result in <code>eax</code>.</td></tr>
+  <tr><td><code>esp</code></td><td>The <b>stack pointer</b>: the address of the top of the stack (next section).</td></tr>
+  <tr><td><code>ebp</code></td><td>The <b>base pointer</b>: often used by a function to find its own local variables.</td></tr>
+  <tr><td><code>eip</code></td><td>The <b>instruction pointer</b>: the address of the next instruction to run. Changing it is how jumps and calls work.</td></tr>
+  <tr><td><code>eflags</code></td><td>Flag bits: results of comparisons, and control bits. Bit 9 is <b>IF</b>, the interrupt flag: when it is 1, the CPU accepts hardware interrupts; when 0, it ignores them. The instruction <code>cli</code> clears IF, <code>sti</code> sets it.</td></tr>
+  <tr><td><code>cs</code>, <code>ds</code>, <code>ss</code>, …</td><td>Segment registers. They hold <b>selectors</b>, indexes into a table of memory segments (the GDT). kacchiOS sets up segments that cover all memory, so they never get in the way.</td></tr>
+</table>
+<p>The whole state of a running computation is "the values in the registers, plus the contents of memory". If you save every register somewhere, you can later put them all back and the computation continues as if nothing had happened. That idea is the basis of the <a href="#context-switch">context switch</a>.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/interrupt.h#int_frame_t"></a> lists the registers saved when an interrupt arrives; <a data-ref="src/interrupt.h#irq_save"></a> reads <code>eflags</code> and tests bit 9 (<code>0x200</code>). The segment table is built in <a data-ref="src/interrupt.c#interrupts_init"></a>. See <a href="interrupts.html">Interrupts</a>.</p>
+
+<h2 id="stack">The stack and function calls</h2>
+<p>A <b>stack</b> is a region of memory used last-in, first-out, like a stack of plates. On x86 it grows <em>downwards</em>: toward lower addresses. <code>esp</code> always points at the last value pushed.</p>
+<ul>
+  <li><code>push X</code> subtracts 4 from <code>esp</code>, then stores X at the address in <code>esp</code>.</li>
+  <li><code>pop R</code> loads the value at <code>esp</code> into register R, then adds 4 to <code>esp</code>.</li>
+  <li><code>call f</code> pushes the address of the instruction after the call (the <b>return address</b>) and jumps to <code>f</code>.</li>
+  <li><code>ret</code> pops the return address into <code>eip</code>, so execution continues just after the <code>call</code>.</li>
+</ul>
+<p>When a C function calls another, the caller pushes the arguments (last argument first), then <code>call</code> pushes the return address. The called function may push registers it wants to reuse and reserve space for its local variables. The part of the stack that belongs to one function call is its <b>stack frame</b>.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 720 330" role="img" aria-label="Stack frames: the caller's frame at the top, then arguments, return address, saved registers and local variables, with esp at the bottom">
+  <defs><marker id="cn-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text class="small" x="20" y="24">higher addresses</text>
+  <rect class="box ext" x="180" y="34" width="300" height="40" rx="4"/><text x="196" y="59">caller's own frame (its locals …)</text>
+  <rect class="box" x="180" y="74" width="300" height="34" rx="4"/><text x="196" y="96">argument 2</text>
+  <rect class="box" x="180" y="108" width="300" height="34" rx="4"/><text x="196" y="130">argument 1</text>
+  <rect class="box ctx" x="180" y="142" width="300" height="34" rx="4"/><text class="title" x="196" y="164">return address</text>
+  <rect class="box" x="180" y="176" width="300" height="34" rx="4"/><text x="196" y="198">saved ebp, ebx, esi, edi (if used)</text>
+  <rect class="box" x="180" y="210" width="300" height="54" rx="4"/><text x="196" y="236">local variables</text><text class="small" x="196" y="253">of the called function</text>
+  <text class="small" x="20" y="300">lower addresses</text>
+  <path class="wire" d="M120,40 L120,290" marker-end="url(#cn-ah)"/><text class="small" x="20" y="160">stack grows</text><text class="small" x="20" y="176">downwards</text>
+  <path class="wire" d="M580,264 L486,264" marker-end="url(#cn-ah)"/><text class="mono" x="586" y="268">esp</text>
+  <text class="small" x="496" y="95">pushed by the caller</text>
+  <text class="small" x="496" y="164">pushed by call</text>
+  <text class="small" x="496" y="198">pushed by the callee</text>
+  <text class="small" x="496" y="236">reserved by the callee</text>
+</svg>
+</div>
+<figcaption>One function call on an x86 stack. <code>ret</code> works only if <code>esp</code> points at the return address again when it runs, which is why every push must be matched by a pop.</figcaption>
+</figure>
+<p>The rules about who saves which register are the <b>calling convention</b>. On 32-bit x86 (the "cdecl" convention GCC uses), <code>eax</code>, <code>ecx</code> and <code>edx</code> are <b>caller-saved</b>: a called function may overwrite them freely. <code>ebx</code>, <code>esi</code>, <code>edi</code> and <code>ebp</code> are <b>callee-saved</b>: a function that changes them must put the old values back before it returns. So, from the caller's point of view, a function call preserves exactly <code>ebx</code>, <code>esi</code>, <code>edi</code>, <code>ebp</code> and <code>esp</code>.</p>
+<p>Every process needs its <b>own</b> stack, because each one is in the middle of its own chain of function calls. If two processes shared a stack, one's pushes would overwrite the other's return addresses.</p>
+<p><b>In kacchiOS:</b> the boot code reserves a 16 KB stack (<a data-ref="src/boot.S#stack_bottom"></a> to <a data-ref="src/boot.S#stack_top"></a>) and points <code>esp</code> at its top before calling C. Each new process gets its own stack from <a data-ref="src/memory.c#stack_alloc"></a>. <a data-ref="src/ctxsw.S#ctxsw"></a> is a function, so it saves only the callee-saved registers. See <a href="boot.html">Boot</a>, <a href="stacks.html">stack allocator</a> and <a href="ctxsw.html">context switch</a>.</p>
+
+<h2 id="memory">Memory and addresses</h2>
+<p>RAM is one long array of bytes. Each byte has a number, its <b>address</b>, starting at 0. A pointer in C is just such a number. <b>Physical memory</b> means the real RAM chips, addressed by their real addresses. Most operating systems add a layer called <b>paging</b> (virtual memory) that lets each process see its own private address space; kacchiOS does not, so every address in the code is a physical address and every process sees the same memory.</p>
+<p>On a PC, the first megabyte holds legacy things such as the BIOS and video memory, so kernels are usually loaded at the 1 MB mark (address <code>0x00100000</code>). The <b>linker</b>, the tool that glues compiled files into one program, decides at which address each part of the kernel will sit. The parts are called <b>sections</b>: <code>.text</code> for code, <code>.data</code> for initialized global variables, and <code>.bss</code> for global variables that start as zero (the file only records its size; the boot code fills it with zeros).</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/link.ld"></a> places the kernel at 1 MB and defines <a data-ref="src/link.ld#__kernel_end"></a>, the first free address after it. <a data-ref="src/boot.S#start"></a> zeroes the BSS. The full memory map, with real addresses, is on <a href="architecture.html">Architecture</a>.</p>
+
+<h2 id="heap">The heap: dynamic allocation</h2>
+<p>Global variables have a size fixed when the program is compiled. Local variables live on the stack and disappear when their function returns. Often a program needs memory whose size it only learns while running, and which must outlive the function that asked for it: a buffer for a message, a list that grows. That memory comes from the <b>heap</b>, a region managed by an <b>allocator</b> with two operations: "give me N bytes" (<code>malloc</code>) and "I am done with this" (<code>free</code>).</p>
+<p>A simple allocator keeps the heap as a list of <b>blocks</b>. Each block begins with a small <b>header</b> recording its size and whether it is free. To allocate, it searches for a free block that is big enough. The search strategy has a name:</p>
+<ul>
+  <li><b>First fit:</b> take the first free block that is big enough. Fast.</li>
+  <li><b>Best fit:</b> look at all free blocks and take the smallest one that is big enough. Slower, but leaves the big blocks intact for big requests.</li>
+</ul>
+<p>If the chosen block is much bigger than needed, the allocator <b>splits</b> it: the front part is handed out, the rest becomes a new free block. When a block is freed, the allocator <b>coalesces</b> (merges) it with free neighbors, so that two adjacent small holes become one bigger hole.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/memory.c#kmalloc"></a> is best fit with splitting, <a data-ref="src/memory.c#kfree"></a> coalesces through <a data-ref="src/memory.c#release"></a>. Each block has a 24-byte <a data-ref="src/memory.c#block_t"></a> header that also records the owner process, so <a data-ref="src/memory.c#kfree_all"></a> can take back everything a process forgot to free. See <a href="memory.html">heap allocator</a>.</p>
+
+<h2 id="fragmentation">Fragmentation</h2>
+<p><b>Fragmentation</b> is memory that is free but cannot be used. It comes in two kinds:</p>
+<ul>
+  <li><b>Internal fragmentation:</b> waste <em>inside</em> an allocated block. If an allocator rounds every request up (to a multiple of 8 bytes, or to a whole 4 KB slot), the rounding is memory the requester got but does not use.</li>
+  <li><b>External fragmentation:</b> waste <em>between</em> blocks. The heap may have 10 KB free in total, but split into ten holes of 1 KB, so a request for 2 KB fails. Coalescing fights it; best fit tends to keep large holes for large requests.</li>
+</ul>
+<p><b>In kacchiOS:</b> <a data-ref="src/memory.c#kmalloc"></a> rounds sizes up to 8 bytes (<a data-ref="src/memory.h#HEAP_ALIGN"></a>), and <a data-ref="src/memory.h#STACK_ROUND"></a> rounds stack sizes up to whole 4 KB slots: both are internal fragmentation, accepted for simplicity and alignment. Coalescing in <a data-ref="src/memory.c#release"></a> limits external fragmentation; the <code>mem</code> shell command prints the block list so you can see it. See <a href="memory.html">heap allocator</a> and <a href="stacks.html">stack allocator</a>.</p>
+
+<h2 id="process">Programs and processes; the PCB</h2>
+<p>A <b>program</b> is code: instructions sitting in memory or in a file. A <b>process</b> is a program <em>being run</em>: the code plus everything that describes where this particular run is. Two processes can run the same program at the same time, each at its own point. What makes a process separate is:</p>
+<ul>
+  <li>its own <b>stack</b> (its chain of function calls and local variables),</li>
+  <li>its saved <b>registers</b> while it is not running,</li>
+  <li>its <b>state</b> (running, waiting, …) and bookkeeping such as its priority.</li>
+</ul>
+<p>The kernel keeps that bookkeeping in a <b>process control block</b> (<b>PCB</b>), one per process, and keeps all PCBs in a <b>process table</b>. Each process has a number, its <b>process ID</b> (<b>pid</b>).</p>
+<p><b>In kacchiOS:</b> a "program" is a C function of type <a data-ref="src/process.h#proc_entry_t"></a>, and a process is started with <a data-ref="src/process.c#process_create"></a>. The PCB is <a data-ref="src/process.h#pcb_t"></a> and the table is <a data-ref="src/process.c#proctab"></a> with room for <a data-ref="src/process.h#NPROC"></a> (16) processes; a pid is simply the index in that table. <code>run hog</code> twice starts two processes running the same function. See <a href="process.html">process manager</a>.</p>
+
+<h2 id="states">Process states</h2>
+<p>At any moment a process is in exactly one <b>state</b>. Every OS has at least these three:</p>
+<ul>
+  <li><b>Running</b> (kacchiOS calls it <code>CURRENT</code>): it is using the CPU right now. On one CPU, only one process can be in this state.</li>
+  <li><b>Ready:</b> it could run, and is waiting for its turn on the CPU.</li>
+  <li><b>Terminated:</b> it has finished, but its resources have not been cleaned up yet.</li>
+</ul>
+<p>Most systems add <b>waiting</b> states for a process that cannot run even if the CPU were free, because it waits for something: a key press, a message, a time to pass. Moving between states is a <b>state transition</b>, and only some transitions make sense: a process that is waiting for a message cannot jump straight to running; it first becomes ready when the message arrives, and then waits for the scheduler to pick it.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 420" role="img" aria-label="kacchiOS process state diagram">
+  <defs><marker id="cn-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="box ext" x="20" y="180" width="110" height="46" rx="23"/><text class="title" x="52" y="208">FREE</text>
+  <rect class="box" x="200" y="180" width="130" height="46" rx="23"/><text class="title" x="232" y="208">READY</text>
+  <rect class="box ctx" x="470" y="180" width="140" height="46" rx="23"/><text class="title" x="495" y="208">CURRENT</text>
+  <rect class="box" x="690" y="180" width="150" height="46" rx="23"/><text class="title" x="706" y="208">TERMINATED</text>
+  <rect class="box" x="330" y="70" width="130" height="46" rx="23"/><text class="title" x="352" y="98">BLOCKED</text>
+  <rect class="box" x="330" y="310" width="130" height="46" rx="23"/><text class="title" x="350" y="338">SLEEPING</text>
+
+  <path class="wire" d="M130,203 L198,203" marker-end="url(#cn-st)"/><text class="small" x="140" y="195">create</text>
+  <path class="wire" d="M330,196 L468,196" marker-end="url(#cn-st)"/><text class="small" x="372" y="188">dispatch</text>
+  <path class="wire" d="M468,214 L332,214" marker-end="url(#cn-st)"/><text class="small" x="352" y="234">preempt / yield</text>
+  <path class="wire" d="M500,180 L440,118" marker-end="url(#cn-st)"/><text class="small" x="482" y="140">receive / wait for key</text>
+  <path class="wire" d="M350,118 L290,178" marker-end="url(#cn-st)"/><text class="small" x="196" y="140">message / key</text>
+  <path class="wire" d="M500,226 L440,308" marker-end="url(#cn-st)"/><text class="small" x="482" y="282">sleep</text>
+  <path class="wire" d="M350,308 L290,228" marker-end="url(#cn-st)"/><text class="small" x="244" y="282">timer</text>
+  <path class="wire" d="M610,203 L688,203" marker-end="url(#cn-st)"/><text class="small" x="616" y="190">exit / kill</text><text class="small" x="626" y="222">fault</text>
+  <path class="wire dash" d="M460,93 C700,93 765,120 765,178" marker-end="url(#cn-st)"/><text class="small" x="640" y="86">kill</text>
+  <path class="wire dash" d="M460,333 C700,333 750,300 750,228" marker-end="url(#cn-st)"/><text class="small" x="640" y="350">kill</text>
+  <path class="wire dash" d="M265,226 C265,415 800,415 800,228" marker-end="url(#cn-st)"/><text class="small" x="520" y="410">kill</text>
+  <path class="wire" d="M720,180 C720,10 75,10 75,178" marker-end="url(#cn-st)"/><text class="small" x="250" y="36">reap: stack and memory freed, slot reused</text>
+</svg>
+</div>
+<figcaption>The states of a kacchiOS process and every transition the kernel allows. Dashed arrows: another process kills one that is READY, BLOCKED or SLEEPING. "fault" is a CPU exception in the running process.</figcaption>
+</figure>
+<p><b>In kacchiOS:</b> the states are the enum <a data-ref="src/process.h#pstate_t"></a>: <a data-ref="src/process.h#pstate_t.PR_CURRENT"></a>, <a data-ref="src/process.h#pstate_t.PR_READY"></a>, <a data-ref="src/process.h#pstate_t.PR_TERMINATED"></a>, plus the waiting states <a data-ref="src/process.h#pstate_t.PR_BLOCKED"></a> and <a data-ref="src/process.h#pstate_t.PR_SLEEPING"></a>, and <a data-ref="src/process.h#pstate_t.PR_FREE"></a> for an unused table slot. Every change goes through <a data-ref="src/process.c#process_set_state"></a>, which checks it against the <a data-ref="src/process.c#legal"></a> table drawn above. See <a href="process.html">process manager</a>.</p>
+
+<h2 id="time-sharing">One CPU, many processes: time sharing</h2>
+<p>A CPU core executes one instruction stream at a time. To run several processes "at once", the OS gives the CPU to one process for a short while, then to another, then another. Each turn lasts milliseconds, so to a human every process seems to make progress continuously. This is <b>time sharing</b> (or <b>multitasking</b>). The part of the OS that decides who gets the next turn is the <b>scheduler</b>; the act of handing the CPU to the chosen process is called <b>dispatching</b>.</p>
+<p>When no process has anything to do, the CPU still has to run <em>something</em>. Systems keep an <b>idle process</b> (kacchiOS, like XINU, calls it the <b>null process</b>) that is always ready, has the lowest priority, and does nothing useful.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 760 170" role="img" aria-label="Time line: processes A and B take turns on one CPU, each turn ending at a timer tick">
+  <text class="small" x="20" y="22">time →  (each mark is one 10 ms timer tick; quantum = 5 ticks)</text>
+  <rect class="box ctx" x="20" y="40" width="250" height="36" rx="4"/><text class="title" x="34" y="63">A runs</text>
+  <rect class="box" x="270" y="40" width="250" height="36" rx="4"/><text class="title" x="284" y="63">B runs</text>
+  <rect class="box ctx" x="520" y="40" width="150" height="36" rx="4"/><text class="title" x="534" y="63">A runs</text>
+  <rect class="box ext" x="670" y="40" width="70" height="36" rx="4"/><text class="small" x="680" y="63">null</text>
+  <path class="wire" d="M20,96 L740,96"/>
+  <path class="wire" d="M20,90 L20,102 M70,90 L70,102 M120,90 L120,102 M170,90 L170,102 M220,90 L220,102 M270,86 L270,106 M320,90 L320,102 M370,90 L370,102 M420,90 L420,102 M470,90 L470,102 M520,86 L520,106 M570,90 L570,102 M620,90 L620,102 M670,90 L670,102 M720,90 L720,102"/>
+  <text class="small" x="230" y="126">quantum used up:</text><text class="small" x="230" y="140">switch to B</text>
+  <text class="small" x="480" y="126">quantum used up:</text><text class="small" x="480" y="140">switch to A</text>
+  <text class="small" x="600" y="126">A sleeps; nothing</text><text class="small" x="600" y="140">ready: null runs</text>
+</svg>
+</div>
+<figcaption>Two processes of equal priority time-sharing one CPU. The switches happen inside the timer's interrupt handler.</figcaption>
+</figure>
+<p><b>In kacchiOS:</b> the scheduler is <a data-ref="src/scheduler.c#resched"></a>; the null process is pid 0, which is what <a data-ref="src/kernel.c#kmain"></a> itself becomes after start-up (its final loop calls <a data-ref="src/process.c#process_reap"></a> and halts until the next interrupt). See <a href="scheduler.html">scheduler</a> and <a href="kernel-shell.html">kmain and shell</a>.</p>
+
+<h2 id="interrupts">Interrupts</h2>
+<p>How does the OS take the CPU back from a process that is busy in a loop and never calls the kernel? With an <b>interrupt</b>: a signal that makes the CPU stop what it is doing, save where it was, and jump to a function chosen by the OS, the <b>interrupt handler</b> (also called an <b>interrupt service routine</b>, ISR). When the handler finishes, the special instruction <code>iret</code> puts the CPU back exactly where it was interrupted. The interrupted code never notices, unless the handler decides to switch to another process first.</p>
+<p>There are two sources of interrupts:</p>
+<ul>
+  <li><b>Hardware interrupts</b> (<b>IRQs</b>, interrupt requests): a device needs attention, for example the timer fired or a byte arrived on the serial port. On a PC they pass through an <b>interrupt controller</b> (the 8259 <b>PIC</b>), which numbers them IRQ 0 to 15 and forwards them to the CPU. The handler must tell the PIC when it is done, by sending an <b>end of interrupt</b> (<b>EOI</b>); until then the PIC holds back further interrupts of that kind.</li>
+  <li><b>Exceptions:</b> the CPU itself detected a problem with the current instruction, such as a division by zero (exception 0) or an invalid memory access (exception 13, general protection fault).</li>
+</ul>
+<p>Each interrupt has a <b>vector</b> number from 0 to 255. The <b>interrupt descriptor table</b> (<b>IDT</b>) is an array, set up by the OS, that tells the CPU which handler to run for each vector. Vectors 0 to 31 are reserved for exceptions, so the OS moves the hardware IRQs elsewhere (kacchiOS: to 32 to 47).</p>
+<p>A hardware interrupt is only accepted while the IF flag in <code>eflags</code> is set. Entering a handler through an "interrupt gate" clears IF automatically, so a handler is not itself interrupted.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/interrupt.c#interrupts_init"></a> builds the IDT, <a data-ref="src/interrupt.c#pic_remap"></a> moves the IRQs to vectors 32 to 47, the assembly entry stubs in <a data-ref="src/isr.S"></a> save the registers and call <a data-ref="src/interrupt.c#exception_handler"></a> or <a data-ref="src/interrupt.c#irq_handler"></a>. A divide by zero in a process terminates only that process: try <code>run crash</code>. See <a href="interrupts.html">Interrupts</a>.</p>
+
+<h2 id="timer">The timer</h2>
+<p>A PC has a programmable timer chip, the 8253/8254 <b>PIT</b> (programmable interval timer). It counts down from a number the OS chooses, at a fixed input rate of 1,193,182 counts per second, and raises IRQ 0 every time it reaches zero. Choosing the number chooses how often the interrupt comes. Each timer interrupt is called a <b>tick</b>. The tick is the heartbeat of a preemptive OS: it is the moment the kernel gets control no matter what the running process is doing, and it is the unit in which the kernel measures time.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/interrupt.c#pit_init"></a> programs the PIT for <a data-ref="src/interrupt.h#TICK_HZ"></a> = 100 ticks per second, so one tick is 10 ms. Each tick runs <a data-ref="src/scheduler.c#sched_tick"></a>. See <a href="life-of-a-tick.html">Life of a timer tick</a>.</p>
+
+<h2 id="preemption">Cooperative and preemptive scheduling</h2>
+<p>There are two ways a process can lose the CPU:</p>
+<ul>
+  <li><b>Cooperative</b> scheduling: a process runs until it gives the CPU up voluntarily, by waiting for something or by calling a function such as <code>yield()</code>. Simple, but one process stuck in a loop freezes the whole system.</li>
+  <li><b>Preemptive</b> scheduling: the kernel may take the CPU away from a process at any time, typically in the timer interrupt handler. A loop can no longer freeze the system. Taking the CPU away is called <b>preemption</b>.</li>
+</ul>
+<p><b>In kacchiOS:</b> scheduling is preemptive. <a data-ref="src/scheduler.c#sched_tick"></a> calls <a data-ref="src/scheduler.c#resched"></a> when the running process's time is up, and <a data-ref="src/scheduler.c#sched_check_preempt"></a> switches at once when a higher-priority process is woken (by a message, a key press, or, during a tick, a sleeper whose time is up). <a data-ref="src/scheduler.c#yield"></a> also exists, for voluntary hand-over. <code>run hog</code> starts a process that never gives up the CPU, yet the shell keeps responding. See <a href="scheduler.html">scheduler</a>.</p>
+
+<h2 id="policies">Scheduling policies, starvation and aging</h2>
+<p>A <b>scheduling policy</b> is the rule for choosing the next process. Three classic ones:</p>
+<dl class="defs">
+  <dt>First come, first served (FCFS)</dt>
+  <dd>Run processes in the order they became ready, each until it finishes or waits. Fair in order, but a long job makes everyone behind it wait.</dd>
+  <dt>Round robin (RR)</dt>
+  <dd>Like FCFS, but each process may run for at most one <b>time quantum</b> (time slice); then it goes to the back of the line and the next one runs. Every ready process gets a turn regularly.</dd>
+  <dt>Priority scheduling</dt>
+  <dd>Each process has a <b>priority</b> number, and the ready process with the highest priority always runs. Important work runs first.</dd>
+</dl>
+<p>Pure priority scheduling has a danger: <b>starvation</b>. If high-priority processes always have work, a low-priority process never runs at all. The classic cure is <b>aging</b>: the longer a process waits in the ready state, the more its priority is raised, until eventually it outranks the others and gets a turn. Once it has run, its priority returns to normal.</p>
+<p><b>In kacchiOS:</b> the policy is priority scheduling, with round robin among processes of equal priority: <a data-ref="src/scheduler.c#pick_next"></a> chooses the highest priority and, among equals, the next one in pid order after the current process. Aging is in <a data-ref="src/scheduler.c#sched_tick"></a>: every <a data-ref="src/scheduler.h#AGING_INTERVAL"></a> (10) ticks in <code>READY</code> adds <a data-ref="src/scheduler.h#AGING_STEP"></a> (1), up to <a data-ref="src/scheduler.h#AGING_CAP"></a> (30); <a data-ref="src/scheduler.c#resched"></a> resets the priority to <code>base_prio</code> when the process runs. Aging never interrupts a running quantum by itself: the raised priority counts at the next scheduling decision (the end of the quantum, or when the running process blocks). <code>run aging</code> shows a priority-2 process getting the CPU despite a priority-20 CPU hog. See <a href="scheduler.html">scheduler</a>.</p>
+
+<h2 id="quantum">The time quantum trade-off</h2>
+<p>How long should a quantum be? Each switch costs time that does no useful work (saving and restoring registers, running the scheduler). So:</p>
+<ul>
+  <li>A <b>short</b> quantum gives quick turns and a responsive system, but more switches, so more overhead.</li>
+  <li>A <b>long</b> quantum wastes less time on switching, but a process may wait a long time for its turn; with a very long quantum, round robin behaves like FCFS.</li>
+</ul>
+<p><b>In kacchiOS:</b> the default is <a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a> = 5 ticks (50 ms). The shell command <code>quantum N</code> changes it at run time through <a data-ref="src/scheduler.c#sched_set_quantum"></a> (1 to 1000 ticks), and <code>stats</code> prints the number of context switches so you can see the effect. See <a href="scheduler.html">scheduler</a> and <a href="shell-commands.html">shell commands</a>.</p>
+
+<h2 id="context-switch">Context switch</h2>
+<p>A process's <b>context</b> is the CPU state it needs to continue: its registers, including <code>esp</code> (where its stack is) and <code>eip</code> (where it is in the code). A <b>context switch</b> saves the context of the running process and loads the context of the next one. After the switch, the CPU continues the next process exactly where that process stopped, as if it had never been interrupted.</p>
+<p>A neat trick makes this short. If each process saves its registers <em>on its own stack</em>, the only thing the kernel has to remember per process is its stack pointer. Switching processes then means: push registers, store <code>esp</code> in the old PCB, load <code>esp</code> from the new PCB, pop registers, return. The return address popped by <code>ret</code> is the one the <em>new</em> process pushed when it last called the switch function, so execution continues in the new process.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/ctxsw.S#ctxsw"></a> is 14 instructions doing exactly that, and the PCB keeps only <code>sp</code>. A brand-new process has never called <code>ctxsw</code>, so <a data-ref="src/process.c#process_create"></a> builds a fake saved frame on its stack whose return address is <a data-ref="src/process.c#proc_bootstrap"></a>. See <a href="ctxsw.html">context switch</a>.</p>
+
+<h2 id="critical-sections">Critical sections and disabling interrupts</h2>
+<p>A <b>race condition</b> happens when two flows of execution use the same data and the result depends on exactly when each one runs. Example: two processes each do <code>count = count + 1</code>. The CPU does this in steps: load <code>count</code>, add 1, store it. If process A loads 5, then a switch happens, B loads 5, adds 1, stores 6, and then A continues, adds 1 and stores 6, one increment is lost.</p>
+<p>A piece of code that must run without such interference is a <b>critical section</b>. It needs <b>mutual exclusion</b>: while one flow is inside, no other may touch the same data. On a machine with several CPUs this requires locks. On a <b>single CPU</b>, there is a simpler answer. The only way another process can run in the middle of your code is that an interrupt arrives and its handler switches processes. If you clear IF (<code>cli</code>), no hardware interrupt is accepted, so nothing can switch away from you until you set it again. Disabling interrupts is therefore a correct lock on a single CPU, as long as the critical section is short (while interrupts are off, the system cannot react to anything).</p>
+<p>One detail matters: critical sections can nest. If function A disables interrupts and calls function B, which also disables and then re-enables them, B must not turn interrupts back on behind A's back. The fix is to save the old IF value and restore <em>that</em>, rather than always enabling.</p>
+<p><b>In kacchiOS:</b> <a data-ref="src/interrupt.h#irq_save"></a> returns the old <code>eflags</code> and clears IF; <a data-ref="src/interrupt.h#irq_restore"></a> sets IF only if it was set before. Every function that touches shared kernel data is bracketed by these two, for example <a data-ref="src/memory.c#kmalloc"></a> and <a data-ref="src/process.c#send"></a>. See <a href="architecture.html">Architecture</a> and <a href="constraints.html">Constraints and why</a>.</p>
+
+<h2 id="ipc">Inter-process communication: message passing</h2>
+<p>Processes often need to cooperate: one produces data, another consumes it. <b>Inter-process communication</b> (<b>IPC</b>) is any mechanism for this. In <b>message passing</b>, the kernel offers two operations: <code>send(pid, message)</code> puts a message in the receiver's queue, and <code>receive()</code> takes the oldest message out of your own queue, waiting if it is empty. Because the kernel does the copying inside a critical section, the two processes never touch shared data directly, so they cannot race.</p>
+<p>The queue has a limited size. When it is full, the sender must be told (or made to wait); the classic <b>producer/consumer</b> example shows both sides of this.</p>
+<p><b>In kacchiOS:</b> each PCB holds a circular queue of <a data-ref="src/process.h#MSGQ_LEN"></a> (8) messages of type <a data-ref="src/process.h#message_t"></a>. <a data-ref="src/process.c#send"></a> returns <code>SYSERR</code> when the queue is full and wakes a receiver that is blocked; <a data-ref="src/process.c#receive"></a> blocks until a message arrives; <a data-ref="src/process.c#try_receive"></a> never blocks. <code>run ipc</code> starts a producer and a consumer. See <a href="ipc.html">message passing</a>.</p>
+
+<h2 id="blocking">Blocking and busy waiting</h2>
+<p>A process that has to wait for something can wait in two ways:</p>
+<ul>
+  <li><b>Busy waiting</b> (polling, spinning): check the condition in a loop, again and again, until it is true. The process keeps the CPU the whole time and does nothing useful with it.</li>
+  <li><b>Blocking:</b> tell the kernel what you are waiting for and leave the running state. The kernel marks the process as waiting, runs something else, and makes the process ready again when the event happens. No CPU time is spent on waiting.</li>
+</ul>
+<p>Busy waiting is acceptable only when the wait is known to be very short, or when there is nothing else to run (early in boot, before there are processes).</p>
+<p><b>In kacchiOS:</b> the shell blocks in <a data-ref="src/serial.c#console_getc"></a> (state <code>BLOCKED</code>) until the serial interrupt handler <a data-ref="src/serial.c#serial_irq"></a> wakes it; <a data-ref="src/process.c#receive"></a> blocks until a message arrives; <a data-ref="src/scheduler.c#sleep_ms"></a> puts a process in <code>SLEEPING</code> until enough ticks pass. Busy waiting remains where the wait is short: <a data-ref="src/serial.c#serial_putc"></a> polls until the serial port can take the next character. The <code>aging</code> demo's <a data-ref="src/shell.c#demo_low"></a> spins on purpose, to use CPU time. The null process does not spin either: it halts the CPU with <code>hlt</code> until the next interrupt. See <a href="serial.html">serial console</a>.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="architecture.html">Architecture</a>: how these ideas map to files, memory and start-up order.</li>
+  <li><a href="constraints.html">Constraints and why</a>: the design decisions that follow from running on bare metal.</li>
+  <li><a href="glossary.html">Glossary</a>: short definitions of every term.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a>: interrupts, scheduling and the context switch working together.</li>
+  <li><a href="viva.html">Viva questions</a>: test yourself.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

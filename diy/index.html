@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>kacchiOS</h1>
+<p class="tagline">Developer documentation for a small x86 operating system with a memory manager, a process manager and a preemptive scheduler.</p>
+
+<aside class="infobox" data-file="src/kernel.c" data-title="kacchiOS" data-caption="Educational bare-metal OS" data-context="Kernel entry point">
+  <span data-row="Kind">32-bit x86 kernel, runs in QEMU</span>
+  <span data-row="Language">C (freestanding, no libc) and GNU assembly</span>
+  <span data-row="Boot">Multiboot, loaded at 1 MB</span>
+  <span data-row="Console">COM1 serial port, 38400 baud</span>
+  <span data-row="Timer">8253 PIT at 100 Hz (10 ms ticks)</span>
+  <span data-row="Processes">up to 16 (<code>NPROC</code>)</span>
+  <span data-row="Memory">1 MB heap + 64 stack slots of 4 KB</span>
+</aside>
+
+<p class="lead"><b>kacchiOS</b> is a teaching operating system. It boots on a bare (emulated) PC with nothing underneath it: no Linux, no C library, no drivers except the ones in this repository. It started as a kernel that could only echo what you typed. This version adds the three parts every operating system needs: a <b>memory manager</b> that hands out and takes back memory, a <b>process manager</b> that keeps track of running programs, and a <b>scheduler</b> that shares one CPU between them by switching quickly from one to the next.</p>
+
+<p>These pages explain the whole code base. They start from the basic ideas (what a process, a stack or an interrupt is), then show exactly how each idea is implemented, line by line, and finally how the parts work together. Links set in <a data-ref="src/memory.c#kmalloc">monospace like this</a> point at real code: hover one to preview it, click it to open it. Every heading and every function is searchable: press <kbd>/</kbd>.</p>
+
+<div class="callout tip"><b>New to operating systems?</b><p>Read <a href="concepts.html">OS concepts from zero</a> first. It explains every term these pages use, with no code. Then follow "Where to start reading" below.</p></div>
+
+<h2>What it does</h2>
+<ul>
+  <li><b>Boots and sets up the CPU.</b> A Multiboot header lets QEMU load the kernel. The kernel installs its own segment table, an interrupt table for CPU faults and hardware interrupts, and starts a 100 Hz timer. See <a href="boot.html">boot</a> and <a href="interrupts.html">interrupts</a>.</li>
+  <li><b>Manages memory.</b> A 1 MB heap serves <a data-ref="src/memory.c#kmalloc"></a> and <a data-ref="src/memory.c#kfree"></a> with a best-fit search, block splitting and merging of free neighbours. Process stacks come from a separate pool of 4 KB slots. When a process ends, everything it allocated is given back. See <a href="memory.html">heap allocator</a> and <a href="stacks.html">stack allocator</a>.</li>
+  <li><b>Runs processes.</b> A table of 16 process control blocks records each process's state, priority, saved stack pointer and message queue. Processes move between <code>READY</code>, <code>CURRENT</code>, <code>BLOCKED</code>, <code>SLEEPING</code> and <code>TERMINATED</code>, and every move is checked against a table of legal transitions. See <a href="process.html">process manager</a>.</li>
+  <li><b>Schedules them.</b> The highest-priority ready process runs; equal priorities take turns every time quantum (5 ticks by default, changeable at run time); aging raises the priority of waiting processes so none starves. A 14-instruction assembly routine does the actual switch. See <a href="scheduler.html">scheduler</a> and <a href="ctxsw.html">context switch</a>.</li>
+  <li><b>Lets processes talk.</b> Each process has a queue of up to 8 messages; <a data-ref="src/process.c#receive"></a> blocks until one arrives. See <a href="ipc.html">message passing</a>.</li>
+  <li><b>Gives you a shell.</b> An interactive shell, itself a process, lists processes, shows memory, changes priorities and the quantum, and starts demo programs that show each feature at work. See <a href="kernel-shell.html">kmain and shell</a> and <a href="shell-commands.html">shell commands</a>.</li>
+</ul>
+
+<h2>The system in one picture</h2>
+<p>Hardware at the bottom, the kernel's managers in the middle, processes on top. Each box links to its page.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 400" role="img" aria-label="Layers of kacchiOS: hardware, low-level kernel, managers, processes">
+  <defs><marker id="ix-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <text class="small" x="20" y="22">PROCESSES</text>
+  <a href="kernel-shell.html"><rect class="box ctx" x="20" y="30" width="190" height="64" rx="10"/><text class="title" x="36" y="56">null (pid 0)</text><text class="small" x="36" y="76">kmain after boot, idles</text></a>
+  <a href="kernel-shell.html"><rect class="box ctx" x="230" y="30" width="190" height="64" rx="10"/><text class="title" x="246" y="56">shell (pid 1)</text><text class="small" x="246" y="76">priority 31, reads input</text></a>
+  <a href="shell-commands.html"><rect class="box ctx" x="440" y="30" width="400" height="64" rx="10"/><text class="title" x="456" y="56">demo processes</text><text class="small" x="456" y="76">hog, counter, producer/consumer, listener, mem, aging, crash</text></a>
+
+  <text class="small" x="20" y="132">MANAGERS</text>
+  <a href="memory.html"><rect class="box" x="20" y="140" width="250" height="84" rx="10"/><text class="title" x="36" y="166">Memory manager</text><text class="small" x="36" y="186">heap: best fit, split, coalesce</text><text class="small" x="36" y="202">stacks: 4 KB slot pool</text><text class="mono" x="36" y="218">memory.c</text></a>
+  <a href="process.html"><rect class="box" x="290" y="140" width="270" height="84" rx="10"/><text class="title" x="306" y="166">Process manager</text><text class="small" x="306" y="186">process table, states, create/kill</text><text class="small" x="306" y="202">message queues (IPC)</text><text class="mono" x="306" y="218">process.c</text></a>
+  <a href="scheduler.html"><rect class="box" x="580" y="140" width="260" height="84" rx="10"/><text class="title" x="596" y="166">Scheduler</text><text class="small" x="596" y="186">priority + round robin, aging</text><text class="small" x="596" y="202">quantum, sleep, ctxsw</text><text class="mono" x="596" y="218">scheduler.c, ctxsw.S</text></a>
+
+  <text class="small" x="20" y="262">LOW-LEVEL KERNEL</text>
+  <a href="boot.html"><rect class="box" x="20" y="270" width="190" height="60" rx="10"/><text class="title" x="36" y="296">boot</text><text class="mono" x="36" y="316">boot.S, link.ld</text></a>
+  <a href="interrupts.html"><rect class="box" x="230" y="270" width="290" height="60" rx="10"/><text class="title" x="246" y="296">interrupts: GDT, IDT, PIC, PIT</text><text class="mono" x="246" y="316">interrupt.c, isr.S</text></a>
+  <a href="serial.html"><rect class="box" x="540" y="270" width="300" height="60" rx="10"/><text class="title" x="556" y="296">serial console + kprintf</text><text class="mono" x="556" y="316">serial.c</text></a>
+
+  <rect class="box ext" x="20" y="350" width="820" height="40" rx="10"/><text class="title" x="36" y="375">x86 CPU · timer chip (PIT) · interrupt controller (PIC) · UART (COM1) · RAM — emulated by QEMU</text>
+
+  <path class="wire" d="M395,270 L660,226" marker-end="url(#ix-ah)"/><text class="mono" x="520" y="252">timer tick</text>
+  <path class="wire" d="M325,94 L325,138" marker-end="url(#ix-ah)"/>
+  <path class="wire" d="M145,94 L145,138" marker-end="url(#ix-ah)"/>
+  <path class="wire" d="M640,94 L700,138" marker-end="url(#ix-ah)"/>
+  <path class="wire dash" d="M560,182 L578,182" marker-end="url(#ix-ah)"/>
+  <path class="wire dash" d="M290,182 L272,182" marker-end="url(#ix-ah)"/>
+</svg>
+</div>
+<figcaption>Processes call into the managers (solid arrows). The process manager uses the memory manager for stacks and reclaims heap blocks; the scheduler decides which process table entry runs (dashed arrows). The timer interrupt is what lets the scheduler take the CPU back from a process that never gives it up.</figcaption>
+</figure>
+
+<h2>Where to start reading</h2>
+<ol>
+  <li><a href="concepts.html">OS concepts from zero</a>: the vocabulary, explained without code.</li>
+  <li><a href="architecture.html">Architecture</a>: the files, the memory map, and who calls whom.</li>
+  <li><a href="boot-sequence.html">Life of a boot</a>: a step-by-step trace from QEMU loading the file to the shell prompt.</li>
+  <li><a href="process.html">process manager</a>, then <a href="scheduler.html">scheduler</a> and <a href="ctxsw.html">context switch</a>: the heart of the project.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a>: how a running process is interrupted and another one takes over, register by register.</li>
+  <li><a href="memory.html">heap allocator</a> and <a href="stacks.html">stack allocator</a>.</li>
+  <li><a href="checklist.html">Checklist mapping</a> and <a href="viva.html">Viva questions</a>: every assignment requirement, where it is implemented, and how to demonstrate it.</li>
+</ol>
+
+<h2>Map of the repository</h2>
+<div class="grid-cards">
+  <a class="card" href="boot.html"><b>src/boot.S, src/link.ld</b><span>Multiboot header, the 16 KB boot stack, clearing BSS, the jump to <code>kmain</code>, and where everything lands in memory.</span></a>
+  <a class="card" href="interrupts.html"><b>src/interrupt.c, src/isr.S</b><span>Segment table, interrupt table, the PIC and timer, exception and IRQ handlers.</span></a>
+  <a class="card" href="serial.html"><b>src/serial.c</b><span>COM1 output, interrupt-driven input with a blocking <code>console_getc</code>, and <code>kprintf</code>.</span></a>
+  <a class="card" href="memory.html"><b>src/memory.c</b><span>Heap allocator and stack allocator, statistics and a self-test.</span></a>
+  <a class="card" href="process.html"><b>src/process.c</b><span>Process table, creation, termination, state machine, utilities, message passing.</span></a>
+  <a class="card" href="scheduler.html"><b>src/scheduler.c, src/ctxsw.S</b><span>Scheduling policy, quantum, aging, sleeping, and the context switch.</span></a>
+  <a class="card" href="kernel-shell.html"><b>src/kernel.c, src/shell.c</b><span>Start-up order, the null process, the shell and its demo programs.</span></a>
+  <a class="card" href="lib.html"><b>src/string.c, io.h, types.h</b><span>The small pieces of a C library the kernel needs, and port I/O.</span></a>
+  <a class="card" href="testing.html"><b>tests/qemu_test.py</b><span>Boots the kernel in QEMU, types commands and checks the output.</span></a>
+  <a class="card" href="docs-site.html"><b>diy/, .github/</b><span>This documentation, its generator, and the workflow that publishes it.</span></a>
+</div>
+
+<h2>Key ideas</h2>
+<dl class="defs">
+  <dt>A process is a stack plus a table entry.</dt>
+  <dd>All of a process's registers are saved on its own stack; its <a data-ref="src/process.h#pcb_t"></a> only remembers the stack pointer. Switching processes means switching stacks: <a data-ref="src/ctxsw.S#ctxsw"></a>.</dd>
+  <dt>The timer makes it preemptive.</dt>
+  <dd>Every 10 ms the timer interrupts whatever is running. <a data-ref="src/scheduler.c#sched_tick"></a> counts down the quantum and calls <a data-ref="src/scheduler.c#resched"></a> when it runs out, so even a process stuck in a loop gives up the CPU.</dd>
+  <dt>Interrupts off means "nobody else runs".</dt>
+  <dd>There is one CPU. With interrupts disabled, no timer tick can switch processes, so the kernel protects shared data by bracketing it with <a data-ref="src/interrupt.h#irq_save"></a> and <a data-ref="src/interrupt.h#irq_restore"></a>. No locks are needed.</dd>
+  <dt>States change only along legal edges.</dt>
+  <dd><a data-ref="src/process.c#process_set_state"></a> checks every change against the <a data-ref="src/process.c#legal"></a> table and refuses, with a message, anything else.</dd>
+  <dt>Termination and cleanup are separate.</dt>
+  <dd>A process that ends is marked <code>TERMINATED</code> at once, but its stack is freed later by <a data-ref="src/process.c#process_reap"></a>, because a process cannot safely free the stack it is still running on.</dd>
+  <dt>Nothing waits by spinning.</dt>
+  <dd>The shell sleeps in <code>BLOCKED</code> until the serial port interrupts with a key; <a data-ref="src/process.c#receive"></a> blocks until <a data-ref="src/process.c#send"></a> wakes it; <a data-ref="src/scheduler.c#sleep_ms"></a> lets the timer wake a process. The CPU then runs other work, or halts in the null process.</dd>
+</dl>
+
+<h2>Working on the code</h2>
+<pre data-lang="sh">
+cd src
+make            # build kernel.elf (i686-elf-gcc if installed, else gcc -m32)
+make run        # boot in QEMU; the serial console is this terminal
+make test       # boot, type commands automatically, check the output
+make debug      # wait for gdb on port 1234
+cd ..
+bun diy/build.ts   # rebuild this documentation's data; fails on broken references
+</pre>
+<p>Details are on <a href="building.html">Build, run, debug</a> and <a href="testing.html">Testing</a>.</p>
+
+<h2>About this documentation</h2>
+<p>The pages in <code>diy/</code> are hand-written HTML. What they know about the code comes from <code>diy/assets/data.js</code>, which <a data-ref="diy/build.ts">the generator</a> writes: it embeds every tracked file, indexes every C function, prototype, macro, type, global, assembly label and Makefile target with its line range and comment, records the <code>#include</code> graph, resolves every code reference in the pages to a line range, and fails if any reference or link no longer points at something real. Opened from disk, code links open your editor; on the published site they open the built-in <a href="source.html">source browser</a>. More on <a href="docs-site.html#this-documentation">This documentation</a>.</p>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

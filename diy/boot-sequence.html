@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Life of a boot — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Life of a boot</h1>
+<p class="tagline">From QEMU opening <code>kernel.elf</code> to the shell prompt and an idle CPU, one function at a time.</p>
+<p class="hatnote">The files involved are documented on <a href="boot.html">boot.S and link.ld</a>, <a href="interrupts.html">interrupts</a>, <a href="serial.html">serial</a> and <a href="kernel-shell.html">kernel and shell</a>. What happens after boot, on every timer tick, is on <a href="life-of-a-tick.html">Life of a tick</a>.</p>
+
+<p class="lead">You type <code>make run</code>. QEMU starts an emulated PC with 64 MB of RAM and its serial port wired to your terminal (<a data-ref="src/Makefile#run"></a>). About a second later you see the <code>kacchiOS&gt;</code> prompt. In between, the CPU goes from "no stack, no interrupts, nothing initialized" to two processes: the shell, which is waiting for a key, and the null process, which has halted the CPU. Press <b>Play</b> or step through with the buttons or the arrow keys. Each step lights the matching arrows in the diagram.</p>
+
+<h2>Walkthrough</h2>
+<div class="stepper">
+<div class="dia-scroll"><svg id="bootseq" viewBox="0 0 1000 640" role="img" aria-label="Sequence diagram of the kacchiOS boot, from QEMU to the idle null process"></svg></div>
+<ol class="steps">
+<li data-lit="b1"><b>1. QEMU finds the Multiboot header</b>
+<p><code>qemu-system-i386 -kernel kernel.elf</code> does not need a disk or a boot loader such as GRUB: QEMU itself implements the <b>Multiboot</b> standard. It scans the first 8 KB of the file for the 32-bit value <code>0x1BADB002</code> (the <i>magic</i>), followed by <i>flags</i> and a <i>checksum</i> chosen so that the three add up to zero. kacchiOS's header is the first thing in the image (<a data-ref="src/boot.S#~.section .multiboot"></a>), placed first by the linker script (<a data-ref="src/link.ld#.text"></a>). Its flags are 0: the kernel asks for nothing extra (no memory map, no video mode), so the loader takes the load addresses from the ELF file itself.</p></li>
+
+<li data-lit="b2"><b>2. QEMU loads the ELF at 1 MB and jumps to <code>start</code></b>
+<p>The ELF program headers say "put this at <code>0x00100000</code>" because the linker script starts at <code>. = 1M</code> (<a data-ref="src/link.ld#~. = 1M"></a>). QEMU copies the code and data there, puts the CPU in 32-bit protected mode with paging off and interrupts disabled, sets <code>EAX = 0x2BADB002</code> and <code>EBX</code> to a Multiboot information block, and jumps to the ELF entry point, <code>start</code> (<code>ENTRY(start)</code> in <a data-ref="src/link.ld"></a>). kacchiOS never reads <code>EAX</code> or <code>EBX</code>.</p></li>
+
+<li data-lit="b3"><b>3. <code>start</code>: interrupts off, stack on</b>
+<p><a data-ref="src/boot.S#start"></a> executes <code>cli</code> to make sure no interrupt arrives before there is an interrupt table to handle it, then loads <code>ESP</code> with <a data-ref="src/boot.S#stack_top"></a>. C code needs a stack for return addresses and local variables, and the Multiboot standard leaves <code>ESP</code> undefined. The stack is 16 KB reserved in <code>.bss</code> (<a data-ref="src/boot.S#stack_bottom"></a>). It grows downward, so <code>ESP</code> starts at the top. This same stack later becomes the null process's stack.</p></li>
+
+<li data-lit="b4"><b>4. Clear BSS with <code>rep stosb</code></b>
+<p>C promises that global and <code>static</code> variables without an initializer start at zero (<code>proctab</code>, <code>rx_head</code>, <code>ticks</code> and many more). Those variables live in the <code>.bss</code> section, which takes no space in the file. The linker script brackets it with <a data-ref="src/link.ld#__bss_start"></a> and <a data-ref="src/link.ld#__bss_end"></a>; <code>start</code> puts the start in <code>EDI</code>, the length in <code>ECX</code>, zero in <code>AL</code>, clears the direction flag with <code>cld</code> so the copy counts upward, and <code>rep stosb</code> stores <code>AL</code> into <code>ECX</code> consecutive bytes. The boot stack lies inside <code>.bss</code> too, which is harmless: nothing has been pushed yet.</p></li>
+
+<li data-lit="b5"><b>5. <code>call kmain</code></b>
+<p>Assembly hands over to C: <a data-ref="src/kernel.c#kmain"></a>. If <code>kmain</code> ever returned, <code>start</code> would fall into its <code>cli; hlt</code> loop (<a data-ref="src/boot.S#~.halt:"></a>). In practice it never returns, because it ends in the null process's infinite loop (step 15).</p></li>
+
+<li data-lit="b6"><b>6. <code>serial_init</code> and the banner</b>
+<p><a data-ref="src/serial.c#serial_init"></a> programs the COM1 UART for 38400 baud, 8 data bits, no parity, 1 stop bit, with its FIFOs on and its interrupts off. Output works from this moment: <a data-ref="src/serial.c#serial_puts"></a> prints the <code>kacchiOS - Minimal Baremetal OS</code> banner and <code>Hello from kacchiOS!</code>. Serial output is set up first so every later step can report what it did.</p></li>
+
+<li data-lit="b7"><b>7. <code>interrupts_init</code>: GDT, IDT, PIC, PIT</b>
+<p><a data-ref="src/interrupt.c#interrupts_init"></a> does four things, all with interrupts still disabled:</p>
+<ul>
+<li>loads a flat <b>GDT</b> (code selector <code>0x08</code>, data selector <code>0x10</code>) and reloads every segment register through <a data-ref="src/isr.S#gdt_flush"></a>, because the Multiboot standard does not promise that the loader's GDT is still valid;</li>
+<li>fills the 48-entry <b>IDT</b>: vectors 0–31 point to the CPU exception stubs, 32–47 to the IRQ stubs (<a data-ref="src/interrupt.c#idt_set"></a>, <a data-ref="src/isr.S#idt_load"></a>);</li>
+<li>remaps the <b>PIC</b> so IRQ0–15 arrive on vectors 32–47 and masks everything except IRQ0 (timer) and IRQ4 (COM1) (<a data-ref="src/interrupt.c#pic_remap"></a>);</li>
+<li>programs the <b>PIT</b> to interrupt 100 times a second (<a data-ref="src/interrupt.c#pit_init"></a>).</li>
+</ul>
+<p>The timer is now counting, but its interrupts wait at the CPU, which ignores them while the interrupt flag is clear.</p></li>
+
+<li data-lit="b8"><b>8. <code>memory_init</code> and <code>mem_selftest</code></b>
+<p><a data-ref="src/memory.c#memory_init"></a> places the 1 MB heap right after the kernel image, at <a data-ref="src/link.ld#__kernel_end"></a> (<code>0x0010a000</code> in the current build), and the 256 KB stack pool right after the heap. Then <a data-ref="src/memory.c#mem_selftest"></a> allocates, frees and checks the heap, and prints <code>[mem] selftest passed (0 failures)</code>. See <a href="memory.html">heap allocator</a> and <a href="stacks.html">stack allocator</a>.</p></li>
+
+<li data-lit="b9"><b>9. <code>process_init</code>: <code>kmain</code> becomes pid 0</b>
+<p><a data-ref="src/process.c#process_init"></a> clears the process table, then fills in slot 0 for the code that is <i>already running</i>: name <code>null</code>, state <code>CURRENT</code>, priority 0 (<code>PRIO_MIN</code>), and sets <code>current</code> to it. No new stack or context is created. From now on <code>kmain</code> <i>is</i> the null process, still on the 16 KB boot stack. That matters for the next steps: when the scheduler later switches away from "the null process", it saves <code>kmain</code>'s registers.</p></li>
+
+<li data-lit="b10"><b>10. <code>scheduler_init</code> and <code>serial_enable_rx_irq</code></b>
+<p><a data-ref="src/scheduler.c#scheduler_init"></a> resets the time slice and prints the policy line (<code>quantum 5 ticks (50 ms), aging on</code>). <a data-ref="src/serial.c#serial_enable_rx_irq"></a> sets bit 0 of the UART's interrupt-enable register, so from now on a received byte raises IRQ4. Then <code>kmain</code> prints <code>Running null process...</code>.</p></li>
+
+<li data-lit="b11"><b>11. <code>process_create("shell", …, PRIO_MAX)</code> preempts at once</b>
+<p><a data-ref="src/process.c#process_create"></a> takes slot 1, allocates an 8 KB stack, and builds a fake <a data-ref="src/ctxsw.S#ctxsw"></a> frame on it whose return address is <a data-ref="src/process.c#proc_bootstrap"></a> and whose saved EFLAGS is <code>0x002</code> (interrupts off). It marks the shell <code>READY</code> and calls <a data-ref="src/scheduler.c#sched_check_preempt"></a>. The shell's priority is 31 and the null process's is 0, so <a data-ref="src/scheduler.c#resched"></a> runs immediately, still inside <code>process_create</code>: null goes to <code>READY</code>, the shell to <code>CURRENT</code>, and <code>ctxsw(&amp;null-&gt;sp, shell-&gt;sp)</code> saves <code>kmain</code>'s registers on the boot stack and switches to the shell's stack.</p></li>
+
+<li data-lit="b12"><b>12. <code>ctxsw</code> "returns" into <code>proc_bootstrap</code>, which enables interrupts</b>
+<p><code>ctxsw</code> pops the fake frame: EFLAGS <code>0x002</code>, four zero registers, then <code>ret</code> jumps to <code>proc_bootstrap</code>. Its first instruction is <code>sti</code> (<a data-ref="src/interrupt.h#irq_enable"></a>). <b>This is the first moment in the whole boot that interrupts are on</b>, so the first timer tick lands while the shell runs, not later in <code>kmain</code>. <code>proc_bootstrap</code> then calls the entry function, <a data-ref="src/shell.c#shell_main"></a>.</p></li>
+
+<li data-lit="b13"><b>13. The shell prints its banner and prompt, then blocks</b>
+<p><code>shell_main</code> prints <code>kacchiOS shell (pid 1). Type 'help' for commands.</code> and <code>kacchiOS&gt; </code>, then <code>read_line</code> calls <a data-ref="src/serial.c#console_getc"></a>. Nothing has been typed, so the shell records itself in <a data-ref="src/serial.c#rx_waiter"></a>, sets itself <code>BLOCKED</code>, and calls <code>resched</code>. The only <code>READY</code> process is null, so <code>ctxsw</code> switches back to the boot stack.</p></li>
+
+<li data-lit="b14"><b>14. Back in <code>kmain</code>: <code>irq_enable</code></b>
+<p>The null process resumes exactly where step 11 left it: inside <code>resched</code>, inside <code>sched_check_preempt</code>, inside <code>process_create</code>. That call returns the shell's pid. Interrupts are off again here, because <code>ctxsw</code> restored the EFLAGS that null saved in step 11, and <code>process_create</code>'s <a data-ref="src/interrupt.h#irq_restore"></a> leaves them off since they were off when it started. <code>kmain</code> therefore calls <a data-ref="src/interrupt.h#irq_enable"></a> to turn them on for good, as the comment above it explains (<a data-ref="src/kernel.c#~process_create() has already switched"></a>). There is no <code>yield</code>: the shell has already run and is <code>BLOCKED</code>, so there is nobody to give the CPU to.</p></li>
+
+<li data-lit="b15"><b>15. The null loop: reap, then halt</b>
+<p><code>kmain</code> enters its final loop: <a data-ref="src/process.c#process_reap"></a> frees the stacks and heap blocks of any <code>TERMINATED</code> process, then <code>hlt</code> stops the CPU until the next interrupt. Every 10 ms the timer wakes it (<a data-ref="src/scheduler.c#sched_tick"></a>), and when a key arrives IRQ4 runs <a data-ref="src/serial.c#serial_irq"></a>, which makes the shell <code>READY</code>; the shell, at priority 31, then preempts null immediately (<a data-ref="src/interrupt.c#irq_handler"></a>). The boot is finished.</p></li>
+</ol>
+</div>
+
+<h2>The real boot log</h2>
+<p>Captured from <code>qemu-system-i386 -kernel src/kernel.elf -m 64M -serial stdio -display none</code> on the current build. Each line comes from the step noted on the right.</p>
+<pre>
+========================================
+    kacchiOS - Minimal Baremetal OS          step 6, kmain
+========================================
+Hello from kacchiOS!
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)        step 8, memory_init
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+[mem] selftest passed (0 failures)                    step 8, mem_selftest
+[sched] priority + round robin, quantum 5 ticks (50 ms), aging on   step 10
+Running null process...                               step 10, kmain
+
+kacchiOS shell (pid 1). Type 'help' for commands.     step 13, shell_main
+kacchiOS&gt;
+</pre>
+<p>The annotations on the right are added here; the kernel prints only the left part. <code>interrupts_init</code>, <code>process_init</code> and <code>serial_enable_rx_irq</code> print nothing.</p>
+
+<h2>Who is running, and are interrupts on?</h2>
+<table>
+<thead><tr><th>Phase</th><th>Code running</th><th>Stack</th><th>Interrupts</th></tr></thead>
+<tbody>
+<tr><td>Steps 2–10</td><td><code>start</code>, then <code>kmain</code></td><td>boot stack (16 KB, in <code>.bss</code>)</td><td>off (Multiboot entry state, plus <code>cli</code>)</td></tr>
+<tr><td>Step 11</td><td>null (pid 0) inside <code>process_create</code></td><td>boot stack</td><td>off</td></tr>
+<tr><td>Steps 12–13</td><td>shell (pid 1)</td><td>8 KB from the stack pool</td><td><b>on</b> from <code>proc_bootstrap</code></td></tr>
+<tr><td>Step 14</td><td>null, back in <code>kmain</code></td><td>boot stack</td><td>off, then on at <code>irq_enable</code></td></tr>
+<tr><td>Step 15 onward</td><td>null when idle, shell when a key arrives</td><td>each on its own</td><td>on, except inside kernel critical sections</td></tr>
+</tbody>
+</table>
+
+<div class="callout why"><b>Why interrupts stay off for so long</b><p>An interrupt that arrives before the IDT is loaded makes the CPU look up a garbage table and triple-fault (reset). One that arrives before <code>process_init</code> would reach <a data-ref="src/scheduler.c#sched_tick"></a>, which dereferences <code>current</code>, still <code>NULL</code>. So everything is built with interrupts off, and the first <code>sti</code> happens only once there is a complete process to return to.</p></div>
+
+<div class="callout"><b>The shell runs before <code>kmain</code> turns interrupts on</b><p>It is tempting to read <code>kmain</code> as "create the shell, enable interrupts, start scheduling". The order is different: <code>process_create</code> switches to the shell straight away (steps 11–13), and the first <code>sti</code> is the one in <code>proc_bootstrap</code>. The <code>irq_enable</code> in <code>kmain</code> (step 14) is needed because null resumes with the interrupts-off <code>EFLAGS</code> it saved in step 11.</p></div>
+
+<div class="callout tip"><b>Do not type before the prompt</b><p><a data-ref="src/serial.c#serial_init"></a> clears the UART's receive FIFO (<code>0xC7</code> to the FIFO control register), so bytes sent before it runs are lost. That is why <a data-ref="tests/qemu_test.py#main"></a> waits for <code>kacchiOS&gt; </code> before typing.</p></div>
+
+<h2>Things to be able to explain</h2>
+<dl class="defs">
+<dt>Why does the kernel start at 1 MB?</dt>
+<dd>On a PC the first megabyte is crowded: the real-mode interrupt table and BIOS data at the bottom, video memory from <code>0xA0000</code>, and the BIOS ROM up to <code>0xFFFFF</code>. Above 1 MB is plain RAM. See <a href="boot.html">boot.S and link.ld</a>.</dd>
+<dt>Who sets up protected mode?</dt>
+<dd>QEMU's Multiboot loader. kacchiOS has no 16-bit code at all; <code>start</code> is already 32-bit code.</dd>
+<dt>Where does the null process's context come from?</dt>
+<dd>Nowhere special: it is <code>kmain</code>, registered in the table by <code>process_init</code>. Its context is first saved by the <code>ctxsw</code> in step 11.</dd>
+<dt>Why must the shell's first switch go through <code>proc_bootstrap</code>?</dt>
+<dd>A new process has never called <code>ctxsw</code>, so there is no real return address on its stack. <code>process_create</code> forges one that points at <code>proc_bootstrap</code>, which enables interrupts (they are off inside every <code>resched</code>), calls the entry function, and calls <code>process_exit</code> if it returns. See <a href="ctxsw.html">context switch</a>.</dd>
+</dl>
+
+<h2>See also</h2>
+<ul>
+<li><a href="boot.html">src/boot.S and src/link.ld</a>: the first instructions and the memory layout.</li>
+<li><a href="interrupts.html">src/interrupt.c and src/isr.S</a>: what step 7 sets up.</li>
+<li><a href="kernel-shell.html">kernel.c and shell.c</a>: <code>kmain</code> and the shell in full.</li>
+<li><a href="ctxsw.html">Context switch</a> and <a href="scheduler.html">scheduler</a>: steps 11–14 in detail.</li>
+<li><a href="life-of-a-tick.html">Life of a tick</a>: what the first timer interrupt does.</li>
+</ul>
+</article>
+<script>
+(() => {
+  const svg = document.getElementById("bootseq");
+  const NS = "http://www.w3.org/2000/svg";
+  const lanes = { qemu: [70, "QEMU"], boot: [210, "boot.S"], kmain: [350, "kmain (pid 0)"], hw: [490, "UART/PIC/PIT"], mgr: [630, "mem / process"], sched: [770, "scheduler"], shell: [910, "shell (pid 1)"] };
+  const el = (tag, attrs, text) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text) n.textContent = text;
+    return n;
+  };
+  const defs = el("defs", {});
+  const marker = el("marker", { id: "bs-ah", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+  marker.append(el("path", { class: "arrowhead", d: "M0,0 L10,5 L0,10 z" }));
+  defs.append(marker);
+  svg.append(defs);
+  for (const [x, name] of Object.values(lanes)) {
+    svg.append(el("rect", { class: "box ctx", x: x - 64, y: 10, width: 128, height: 30, rx: 8 }));
+    svg.append(el("text", { class: "title", x, y: 30, "text-anchor": "middle" }, name));
+    svg.append(el("line", { class: "wire dash", x1: x, y1: 40, x2: x, y2: 630 }));
+  }
+  const rows = [
+    ["b1", "qemu", null, "find Multiboot header"],
+    ["b2", "qemu", "boot", "load at 1 MB, jump to start"],
+    ["b3", "boot", null, "cli; esp = stack_top"],
+    ["b4", "boot", null, "rep stosb: clear .bss"],
+    ["b5", "boot", "kmain", "call kmain"],
+    ["b6", "kmain", "hw", "serial_init, banner"],
+    ["b7", "kmain", "hw", "GDT, IDT, PIC remap, PIT 100 Hz"],
+    ["b8", "kmain", "mgr", "memory_init, mem_selftest"],
+    ["b9", "kmain", "mgr", "process_init: I am pid 0"],
+    ["b10", "kmain", "sched", "scheduler_init"],
+    ["b10", "kmain", "hw", "serial_enable_rx_irq"],
+    ["b11", "kmain", "mgr", "process_create(shell, 31)"],
+    ["b11", "mgr", "sched", "sched_check_preempt → resched"],
+    ["b12", "sched", "shell", "ctxsw → proc_bootstrap: sti"],
+    ["b13", "shell", null, "banner, prompt"],
+    ["b13", "shell", "sched", "console_getc: BLOCKED"],
+    ["b14", "sched", "kmain", "ctxsw back to null"],
+    ["b14", "kmain", null, "irq_enable"],
+    ["b15", "kmain", null, "for (;;) { process_reap; hlt }"],
+    ["b15", "hw", "kmain", "IRQ0 every 10 ms wakes hlt"],
+  ];
+  const groups = {};
+  rows.forEach(([id, from, to, label], k) => {
+    const y = 66 + k * 28;
+    const g = groups[id] || (groups[id] = svg.appendChild(el("g", { id, class: "msg" })));
+    const x1 = lanes[from][0];
+    if (!to) {
+      const left = x1 > 700;
+      g.append(el("rect", { class: "box", x: x1 - 6, y: y - 13, width: 12, height: 20, rx: 2 }));
+      g.append(el("text", { class: "small", x: left ? x1 - 14 : x1 + 14, y: y + 2, "text-anchor": left ? "end" : "start" }, label));
+    } else {
+      const x2 = lanes[to][0];
+      const dir = x2 > x1 ? 1 : -1;
+      g.append(el("line", { class: "wire", x1, y1: y, x2: x2 - dir * 4, y2: y, "marker-end": "url(#bs-ah)" }));
+      g.append(el("text", { class: "mono", x: (x1 + x2) / 2, y: y - 5, "text-anchor": "middle" }, label));
+    }
+  });
+})();
+</script>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

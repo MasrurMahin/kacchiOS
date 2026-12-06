@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Architecture</h1>
+<p class="tagline">The files and layers of kacchiOS, who calls whom, where everything sits in physical memory, the global state, the rule that protects it, and the order in which the system comes to life.</p>
+<p class="hatnote">New to the vocabulary? Read <a href="concepts.html">OS concepts from zero</a> first. For a step-by-step trace of start-up, see <a href="boot-sequence.html">Life of a boot</a>.</p>
+
+<p class="lead">kacchiOS is one program, <code>kernel.elf</code>, built from eleven source files (<a data-ref="src/Makefile#OBJS"></a>). There is no separation between "kernel" and "user": every process is a C function inside that program, runs with full hardware privilege, and sees the same memory. What separates processes is only that each has its own stack and its own entry in the process table. The code is organized in three layers: low-level code that talks to the CPU and devices, three managers (memory, processes, scheduling), and the processes on top, the shell and its demos.</p>
+
+<h2>Files and layers</h2>
+<table>
+  <tr><th>Layer</th><th>File</th><th>Role</th><th>Page</th></tr>
+  <tr><td rowspan="5">Low level</td><td><a data-ref="src/boot.S"></a>, <a data-ref="src/link.ld"></a></td><td>Multiboot header, 16 KB boot stack, clear BSS, call <code>kmain</code>; place the kernel at 1 MB.</td><td><a href="boot.html">boot</a></td></tr>
+  <tr><td><a data-ref="src/interrupt.c"></a>, <a data-ref="src/interrupt.h"></a></td><td>GDT, IDT, PIC remap, PIT at 100 Hz, exception and IRQ handlers in C; <code>irq_save</code>/<code>irq_restore</code>.</td><td><a href="interrupts.html">interrupts</a></td></tr>
+  <tr><td><a data-ref="src/isr.S"></a></td><td>Assembly entry stubs for the 32 exceptions and 16 IRQs; loading the GDT and IDT.</td><td><a href="interrupts.html">interrupts</a></td></tr>
+  <tr><td><a data-ref="src/serial.c"></a></td><td>COM1 output by polling, input by interrupt into a 128-byte buffer, <code>kprintf</code>.</td><td><a href="serial.html">serial</a></td></tr>
+  <tr><td><a data-ref="src/string.c"></a>, <a data-ref="src/io.h"></a>, <a data-ref="src/types.h"></a></td><td>The few libc functions the kernel needs, port I/O, fixed-width types, <code>OK</code>/<code>SYSERR</code>.</td><td><a href="lib.html">lib</a></td></tr>
+  <tr><td rowspan="3">Managers</td><td><a data-ref="src/memory.c"></a></td><td>Heap (best fit, split, coalesce, per-owner reclaim) and the stack slot pool.</td><td><a href="memory.html">memory</a>, <a href="stacks.html">stacks</a></td></tr>
+  <tr><td><a data-ref="src/process.c"></a></td><td>Process table, create, exit, kill, reap, checked state transitions, utilities, message passing.</td><td><a href="process.html">process</a>, <a href="ipc.html">ipc</a></td></tr>
+  <tr><td><a data-ref="src/scheduler.c"></a>, <a data-ref="src/ctxsw.S"></a></td><td>Priority + round robin policy, quantum, aging, sleep; the register-level switch.</td><td><a href="scheduler.html">scheduler</a>, <a href="ctxsw.html">ctxsw</a></td></tr>
+  <tr><td rowspan="2">Processes</td><td><a data-ref="src/kernel.c"></a></td><td><code>kmain</code>: start-up order, then the body of the null process.</td><td><a href="kernel-shell.html">kernel and shell</a></td></tr>
+  <tr><td><a data-ref="src/shell.c"></a></td><td>The shell process and the seven demo programs.</td><td><a href="kernel-shell.html">kernel and shell</a>, <a href="shell-commands.html">commands</a></td></tr>
+</table>
+
+<h2>Who calls whom</h2>
+<p>The arrows below are function calls between files. Nearly every file also calls <a data-ref="src/serial.c#kprintf"></a>; those arrows are left out, as are calls to <a data-ref="src/string.c"></a>.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 880 470" role="img" aria-label="Call graph between the source files of kacchiOS">
+  <defs><marker id="ar-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <a href="boot.html"><rect class="box" x="20" y="20" width="150" height="52" rx="8"/><text class="title" x="34" y="44">boot.S</text><text class="small" x="34" y="62">start</text></a>
+  <a href="kernel-shell.html"><rect class="box ctx" x="240" y="20" width="170" height="52" rx="8"/><text class="title" x="254" y="44">kernel.c</text><text class="small" x="254" y="62">kmain = null process</text></a>
+  <a href="kernel-shell.html"><rect class="box ctx" x="600" y="20" width="200" height="52" rx="8"/><text class="title" x="614" y="44">shell.c</text><text class="small" x="614" y="62">shell + demo processes</text></a>
+
+  <a href="process.html"><rect class="box" x="240" y="160" width="170" height="52" rx="8"/><text class="title" x="254" y="184">process.c</text><text class="small" x="254" y="202">PCBs, states, IPC</text></a>
+  <a href="scheduler.html"><rect class="box" x="490" y="160" width="170" height="52" rx="8"/><text class="title" x="504" y="184">scheduler.c</text><text class="small" x="504" y="202">resched, tick, sleep</text></a>
+  <a href="ctxsw.html"><rect class="box" x="730" y="160" width="130" height="52" rx="8"/><text class="title" x="744" y="184">ctxsw.S</text><text class="small" x="744" y="202">ctxsw</text></a>
+
+  <a href="memory.html"><rect class="box" x="20" y="290" width="170" height="52" rx="8"/><text class="title" x="34" y="314">memory.c</text><text class="small" x="34" y="332">heap + stack slots</text></a>
+  <a href="interrupts.html"><rect class="box" x="300" y="290" width="190" height="52" rx="8"/><text class="title" x="314" y="314">interrupt.c</text><text class="small" x="314" y="332">GDT, IDT, PIC, PIT</text></a>
+  <a href="interrupts.html"><rect class="box" x="600" y="290" width="150" height="52" rx="8"/><text class="title" x="614" y="314">isr.S</text><text class="small" x="614" y="332">entry stubs</text></a>
+
+  <a href="serial.html"><rect class="box" x="300" y="400" width="190" height="52" rx="8"/><text class="title" x="314" y="424">serial.c</text><text class="small" x="314" y="442">COM1, console, kprintf</text></a>
+  <rect class="box ext" x="600" y="400" width="250" height="52" rx="8"/><text class="title" x="614" y="424">hardware</text><text class="small" x="614" y="442">timer IRQ0, COM1 IRQ4, CPU faults</text>
+
+  <path class="wire" d="M170,46 L238,46" marker-end="url(#ar-ah)"/><text class="mono" x="176" y="38">kmain</text>
+  <path class="wire dash" d="M410,46 L598,46" marker-end="url(#ar-ah)"/><text class="mono" x="430" y="38">process_create(shell_main)</text>
+  <path class="wire" d="M325,72 L325,158" marker-end="url(#ar-ah)"/>
+  <path class="wire" d="M270,72 L110,288" marker-end="url(#ar-ah)"/><text class="mono" x="120" y="200">memory_init</text>
+  <path class="wire" d="M380,72 L395,288" marker-end="url(#ar-ah)"/><text class="mono" x="396" y="250">interrupts_init</text>
+  <path class="wire" d="M640,72 L400,160" marker-end="url(#ar-ah)"/>
+  <path class="wire" d="M700,72 L590,158" marker-end="url(#ar-ah)"/><text class="mono" x="660" y="120">sleep_ms</text>
+  <path class="wire" d="M410,186 L488,186" marker-start="url(#ar-ah)" marker-end="url(#ar-ah)"/><text class="mono" x="418" y="150">resched / set_state</text>
+  <path class="wire" d="M660,186 L728,186" marker-end="url(#ar-ah)"/>
+  <path class="wire" d="M270,212 L150,288" marker-end="url(#ar-ah)"/><text class="mono" x="70" y="262">stack_alloc, kfree_all</text>
+  <path class="wire" d="M600,316 L492,316" marker-start="url(#ar-ah)" marker-end="url(#ar-ah)"/><text class="mono" x="502" y="308">handlers / gdt_flush</text>
+  <path class="wire" d="M450,290 L540,214" marker-end="url(#ar-ah)"/><text class="mono" x="500" y="262">sched_tick</text>
+  <path class="wire" d="M395,342 L395,398" marker-end="url(#ar-ah)"/><text class="mono" x="402" y="378">serial_irq</text>
+  <path class="wire dash" d="M480,400 L560,214" marker-end="url(#ar-ah)"/><text class="mono" x="500" y="370">resched (blocking read)</text>
+  <path class="wire" d="M680,400 L680,344" marker-end="url(#ar-ah)"/><text class="mono" x="688" y="380">interrupts</text>
+</svg>
+</div>
+<figcaption>Calls between files. The shell is not called by <code>kmain</code>; it is started as a separate process (dashed). Two-headed arrows: calls go both ways, for example the scheduler calls <code>process_set_state</code> and the process manager calls <code>resched</code>.</figcaption>
+</figure>
+<p>A few dependencies are worth knowing by name:</p>
+<ul>
+  <li><b>The process manager uses the memory manager.</b> <a data-ref="src/process.c#process_create"></a> gets a stack from <a data-ref="src/memory.c#stack_alloc"></a>; <a data-ref="src/process.c#process_reap"></a> gives it back with <a data-ref="src/memory.c#stack_free"></a> and reclaims leaked heap blocks with <a data-ref="src/memory.c#kfree_all"></a>.</li>
+  <li><b>The memory manager reads the process manager's <code>current</code>.</b> <a data-ref="src/memory.c#kmalloc"></a> records <code>current-&gt;pid</code> as the owner of each block.</li>
+  <li><b>The process manager and the scheduler call each other.</b> Blocking, exiting and waking all end in <a data-ref="src/scheduler.c#resched"></a> or <a data-ref="src/scheduler.c#sched_check_preempt"></a>; the scheduler changes states only through <a data-ref="src/process.c#process_set_state"></a>.</li>
+  <li><b>Interrupts drive the scheduler.</b> <a data-ref="src/interrupt.c#irq_handler"></a> calls <a data-ref="src/scheduler.c#sched_tick"></a> for the timer and <a data-ref="src/scheduler.c#sched_check_preempt"></a> for everything else.</li>
+  <li><b>The serial driver blocks processes.</b> <a data-ref="src/serial.c#console_getc"></a> marks the caller <code>BLOCKED</code> and calls <code>resched</code>; <a data-ref="src/serial.c#serial_irq"></a> marks it <code>READY</code> again.</li>
+</ul>
+
+<h3>The include graph</h3>
+<p>Headers include at most <a data-ref="src/types.h"></a> (<code>shell.h</code> includes nothing), so there are no include cycles. The <code>.c</code> files include what they call:</p>
+<table>
+  <tr><th>File</th><th>Includes</th></tr>
+  <tr><td><code>kernel.c</code></td><td>types, serial, interrupt, memory, process, scheduler, shell</td></tr>
+  <tr><td><code>shell.c</code></td><td>shell, serial, string, io, memory, process, scheduler, interrupt</td></tr>
+  <tr><td><code>process.c</code></td><td>process, memory, scheduler, interrupt, serial, string</td></tr>
+  <tr><td><code>scheduler.c</code></td><td>scheduler, process, interrupt, serial</td></tr>
+  <tr><td><code>memory.c</code></td><td>memory, process, interrupt, serial</td></tr>
+  <tr><td><code>interrupt.c</code></td><td>interrupt, io, serial, process, scheduler</td></tr>
+  <tr><td><code>serial.c</code></td><td>serial, io, interrupt, process, scheduler</td></tr>
+  <tr><td><code>string.c</code></td><td>string</td></tr>
+</table>
+<p>Nearly everything includes <a data-ref="src/interrupt.h"></a>, because that is where <a data-ref="src/interrupt.h#irq_save"></a> and <a data-ref="src/interrupt.h#irq_restore"></a> live, and <a data-ref="src/process.h"></a>, because that is where <a data-ref="src/process.c#current"></a> is declared. The assembly files include nothing; they reach C through <code>.global</code> and <code>.extern</code> symbols.</p>
+
+<h2>Physical memory map</h2>
+<p>There is no paging, so the addresses below are real RAM addresses. QEMU is started with 64 MB (<a data-ref="src/Makefile#run"></a>); kacchiOS uses about the first 2.3 MB of it. The numbers are from the current build: the boot log prints the heap and stack ranges, and the section and symbol addresses come from <code>objdump -h</code> and <code>nm</code> on <code>kernel.elf</code>. They move when the code grows.</p>
+<pre data-lang="sh">
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+</pre>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 820 560" role="img" aria-label="Physical memory map of kacchiOS from 0 to 64 MB">
+  <text class="small" x="20" y="20">address</text>
+  <rect class="box ext" x="170" y="30" width="330" height="44" rx="4"/><text class="small" x="186" y="57">first 1 MB: BIOS, video memory (not used)</text>
+  <text class="mono" x="20" y="34">0x00000000</text>
+
+  <text class="mono" x="20" y="80">0x00100000</text>
+  <a href="boot.html"><rect class="box" x="170" y="74" width="330" height="56" rx="4"/><text class="title" x="186" y="96">.text</text><text class="small" x="186" y="116">Multiboot header first, then code, read-only data</text></a>
+  <text class="mono" x="20" y="134">0x0010465c</text>
+  <rect class="box" x="170" y="130" width="330" height="30" rx="4"/><text class="title" x="186" y="150">.data</text><text class="small" x="240" y="150">isr_stub_table, quantum, …</text>
+  <text class="mono" x="20" y="164">0x00104740</text>
+  <a href="boot.html"><rect class="box ctx" x="170" y="160" width="330" height="56" rx="4"/><text class="title" x="186" y="182">.bss: boot stack, 16 KB</text><text class="small" x="186" y="202">stack of kmain = the null process</text></a>
+  <text class="mono" x="20" y="220">0x00108740</text>
+  <a href="process.html"><rect class="box" x="170" y="216" width="330" height="50" rx="4"/><text class="title" x="186" y="238">.bss: other globals</text><text class="small" x="186" y="256">proctab at 0x00108a20 (2176 bytes), gdt, idt, rx_buf …</text></a>
+  <text class="mono" x="20" y="270">0x001092a8</text>
+  <rect class="box ext" x="170" y="266" width="330" height="22" rx="4"/><text class="small" x="186" y="282">padding to a 4 KB boundary</text>
+  <text class="mono" x="20" y="292">0x0010a000</text><text class="mono" x="520" y="292">__kernel_end</text>
+  <a href="memory.html"><rect class="box ctx" x="170" y="288" width="330" height="100" rx="4"/><text class="title" x="186" y="316">HEAP, 1 MB</text><text class="small" x="186" y="336">kmalloc / kfree; first header at 0x0010a000,</text><text class="small" x="186" y="352">first payload at 0x0010a018</text></a>
+  <text class="mono" x="20" y="392">0x0020a000</text>
+  <a href="stacks.html"><rect class="box ctx" x="170" y="388" width="330" height="70" rx="4"/><text class="title" x="186" y="414">STACKS, 64 slots x 4 KB</text><text class="small" x="186" y="434">one stack per process (except pid 0)</text></a>
+  <text class="mono" x="20" y="462">0x0024a000</text>
+  <rect class="box ext" x="170" y="458" width="330" height="70" rx="4"/><text class="small" x="186" y="490">unused, up to the end of RAM</text>
+  <text class="mono" x="20" y="532">0x04000000</text><text class="small" x="520" y="532">64 MB (QEMU -m 64M)</text>
+
+  <text class="small" x="520" y="104">link.ld: . = 1M</text>
+  <text class="small" x="520" y="186">boot.S: stack_bottom … stack_top</text>
+  <text class="small" x="520" y="340">memory_init: heap_start</text>
+  <text class="small" x="520" y="420">memory_init: stack_region</text>
+</svg>
+</div>
+<figcaption>Physical memory after boot, low addresses at the top (not to scale). Click a region for its page.</figcaption>
+</figure>
+<dl class="defs">
+  <dt>Kernel image (from 1 MB)</dt>
+  <dd><a data-ref="src/link.ld"></a> starts at <code>. = 1M</code> and lays out <code>.text</code> (with the <code>.multiboot</code> section first, so the bootloader finds the header in the first 8 KB), <code>.data</code> and <code>.bss</code>. It records <a data-ref="src/link.ld#__bss_start"></a> and <a data-ref="src/link.ld#__bss_end"></a> for <a data-ref="src/boot.S#start"></a>, which zeroes the range, and <a data-ref="src/link.ld#__kernel_end"></a>, aligned to 4096.</dd>
+  <dt>Boot stack (16 KB, in .bss)</dt>
+  <dd><a data-ref="src/boot.S#stack_bottom"></a> reserves 16384 bytes; <code>esp</code> starts at <a data-ref="src/boot.S#stack_top"></a>. <code>kmain</code> runs on it and keeps it when it becomes the null process, which is why <a data-ref="src/process.c#process_init"></a> gives pid 0 no <code>stack_base</code>.</dd>
+  <dt>Heap (1 MB)</dt>
+  <dd><a data-ref="src/memory.c#memory_init"></a> sets <code>heap_start</code> to <code>__kernel_end</code> rounded up to 4 KB (already aligned here) and makes the whole <a data-ref="src/memory.h#HEAP_SIZE"></a> one free block: 1048576 bytes minus a 24-byte header = 1048552 free bytes, as <code>mem</code> prints.</dd>
+  <dt>Stack region (256 KB)</dt>
+  <dd>Starts right after the heap: <a data-ref="src/memory.h#STACK_SLOTS"></a> (64) slots of <a data-ref="src/memory.h#STACK_SLOT_SIZE"></a> (4096) bytes. Slot <i>i</i> is at <code>0x0020a000 + i × 0x1000</code>. The shell asks for 8192 bytes, so it takes two slots; being the first stack allocated after the self-test has freed its test stacks, it gets slots 0 and 1. Every process stack has <a data-ref="src/process.h#STACK_CANARY"></a> written at its lowest word.</dd>
+</dl>
+<div class="callout warn"><b>Nothing checks these boundaries</b><p>The kernel never asks how much RAM exists. It assumes the 2.3 MB after 1 MB are there, which they are under QEMU with 64 MB. A process that overflows its stack writes into the stack below it (or, for slot 0, into the end of the heap); the canary only <em>reports</em> it, when <code>ps</code> calls <a data-ref="src/process.c#process_stack_ok"></a>. See <a href="constraints.html">Constraints and why</a>.</p></div>
+
+<h2>The process table</h2>
+<p><a data-ref="src/process.c#proctab"></a> is a global array of <a data-ref="src/process.h#NPROC"></a> = 16 <a data-ref="src/process.h#pcb_t"></a> entries in <code>.bss</code>. The pid of a process is its index, set once in <a data-ref="src/process.c#process_init"></a> and never changed. Entry 0 is always the null process; <a data-ref="src/process.c#process_create"></a> searches entries 1 to 15 for a <code>PR_FREE</code> slot, so a pid is reused once its process has been reaped. On this 32-bit build each PCB is 136 bytes:</p>
+<table>
+  <tr><th>Offset</th><th>Field</th><th>Meaning</th></tr>
+  <tr><td>0</td><td><code>pid</code>, <code>state</code></td><td>Index in the table; one of <a data-ref="src/process.h#pstate_t"></a>.</td></tr>
+  <tr><td>8</td><td><code>name[16]</code></td><td>Copied with <a data-ref="src/string.c#strncpy_safe"></a>, always NUL-terminated.</td></tr>
+  <tr><td>24</td><td><code>sp</code></td><td>Saved stack pointer: the only CPU state kept in the PCB. Everything else is on the process's stack (<a href="ctxsw.html">ctxsw</a>).</td></tr>
+  <tr><td>28</td><td><code>stack_base</code>, <code>stack_size</code></td><td>Lowest address and rounded size of the stack; <code>NULL</code> for pid 0.</td></tr>
+  <tr><td>36</td><td><code>entry</code>, <code>arg</code></td><td>The function the process runs and its argument, used by <a data-ref="src/process.c#proc_bootstrap"></a>.</td></tr>
+  <tr><td>44</td><td><code>base_prio</code>, <code>prio</code></td><td>Given priority and effective priority (base plus aging bonus).</td></tr>
+  <tr><td>52</td><td><code>wait_ticks</code>, <code>sleep_ticks</code>, <code>cpu_ticks</code></td><td>Aging counter, ticks left to sleep, ticks of CPU used (<code>volatile</code>, because the timer interrupt changes it).</td></tr>
+  <tr><td>64</td><td><code>msgq[8]</code>, <code>msg_head</code>, <code>msg_count</code></td><td>Circular message queue for <a href="ipc.html">IPC</a>.</td></tr>
+</table>
+<p>A fixed array instead of a linked list means no allocation when a process is created and constant-time lookup by pid. The scheduler simply scans all 16 entries (<a data-ref="src/scheduler.c#pick_next"></a>); there are no separate ready or sleep queues.</p>
+
+<h2>Global state</h2>
+<p>All kernel state is in a few global variables. Most are <code>static</code>, so only their own file can touch them; the rest of the kernel goes through functions.</p>
+<table>
+  <tr><th>File</th><th>Variables</th><th>What they hold</th></tr>
+  <tr><td><code>process.c</code></td><td><a data-ref="src/process.c#proctab"></a>, <a data-ref="src/process.c#current"></a></td><td>The process table and a pointer to the running process's PCB. Both are visible everywhere through <code>process.h</code>.</td></tr>
+  <tr><td><code>scheduler.c</code></td><td><a data-ref="src/scheduler.c#quantum"></a>, <a data-ref="src/scheduler.c#quantum_left"></a>, <a data-ref="src/scheduler.c#aging_enabled"></a>, <a data-ref="src/scheduler.c#ticks"></a>, <a data-ref="src/scheduler.c#switches"></a></td><td>The configured quantum and what is left of the current one (a single counter, reset at every dispatch), the aging switch, ticks since boot, number of context switches.</td></tr>
+  <tr><td><code>memory.c</code></td><td><a data-ref="src/memory.c#heap_head"></a>, <a data-ref="src/memory.c#heap_start"></a>, <a data-ref="src/memory.c#stack_region"></a>, <a data-ref="src/memory.c#slot_run"></a></td><td>First heap block, region starts, and the per-slot map of the stack pool.</td></tr>
+  <tr><td><code>serial.c</code></td><td><a data-ref="src/serial.c#rx_buf"></a>, <a data-ref="src/serial.c#rx_head"></a>, <a data-ref="src/serial.c#rx_tail"></a>, <a data-ref="src/serial.c#rx_waiter"></a></td><td>The 128-byte input ring buffer and the process blocked waiting for input.</td></tr>
+  <tr><td><code>interrupt.c</code></td><td><a data-ref="src/interrupt.c#gdt"></a>, <a data-ref="src/interrupt.c#idt"></a>, <a data-ref="src/interrupt.c#gdt_ptr"></a>, <a data-ref="src/interrupt.c#idt_ptr"></a></td><td>The CPU's descriptor tables. Written once at boot.</td></tr>
+</table>
+
+<h2>The interrupt-disable discipline</h2>
+<p>kacchiOS runs on one CPU, and the only thing that can switch processes in the middle of a function is an interrupt. So the kernel protects every piece of shared state the same way: with interrupts off (see <a href="concepts.html#critical-sections">Critical sections</a> in the concepts page). The rules, all visible in the code:</p>
+<ol>
+  <li><b>Bracket every access to shared data.</b> A function that reads or changes the process table, the heap, the stack map, the input buffer or the scheduler's counters starts with <code>flags = irq_save()</code> and ends with <code>irq_restore(flags)</code>. Examples: <a data-ref="src/memory.c#kmalloc"></a>, <a data-ref="src/memory.c#stack_alloc"></a>, <a data-ref="src/process.c#process_create"></a>, <a data-ref="src/process.c#send"></a>, <a data-ref="src/serial.c#console_getc"></a>, and <a data-ref="src/serial.c#kprintf"></a>, which holds interrupts off for a whole line so the output of two processes never interleaves.</li>
+  <li><b>Restore, do not enable.</b> <a data-ref="src/interrupt.h#irq_restore"></a> sets IF only if it was set when <a data-ref="src/interrupt.h#irq_save"></a> was called, so these brackets nest: <code>receive</code> calls <code>try_receive</code>, which brackets again, and the inner restore does not turn interrupts on early.</li>
+  <li><b><code>resched</code> needs interrupts off.</b> Its prototype says so (<a data-ref="src/scheduler.h#resched"></a>). Every caller is inside a bracket, or in an interrupt handler.</li>
+  <li><b>Handlers run with interrupts off.</b> Each IDT entry is an interrupt gate (<code>type_attr = 0x8E</code> in <a data-ref="src/interrupt.c#idt_set"></a>), so the CPU clears IF on entry; <code>iret</code> restores the interrupted code's <code>eflags</code>.</li>
+  <li><b>IF belongs to each process.</b> <a data-ref="src/ctxsw.S#ctxsw"></a> pushes and pops <code>eflags</code>, so each process gets back the interrupt flag it had when it was switched out. A process switched out inside the timer handler resumes with IF = 0 and gets IF = 1 back from <code>iret</code>.</li>
+  <li><b>New processes start with interrupts off.</b> <a data-ref="src/process.c#process_create"></a> stores <code>eflags = 0x002</code> (IF = 0) in the first frame; <a data-ref="src/process.c#proc_bootstrap"></a> turns interrupts on as its first act.</li>
+  <li><b>A dying process never restores.</b> <a data-ref="src/process.c#process_exit"></a> calls <code>irq_save()</code> and drops the result; it switches away for good.</li>
+</ol>
+<div class="callout why"><b>Why not locks?</b><p>A lock protects against another CPU, or against another process that runs while you hold it. With one CPU and interrupts off, no other process can run at all, so there is nothing to lock against. A lock would also need a way to wait for it, which is the scheduler, which is itself the thing being protected. More in <a href="constraints.html">Constraints and why</a>.</p></div>
+
+<h2>Start-up order</h2>
+<p><a data-ref="src/boot.S#start"></a> runs <code>cli</code>, sets up the stack, clears BSS and calls <a data-ref="src/kernel.c#kmain"></a>. Interrupts stay off from there until the first process turns them on. <code>kmain</code> then does, in this order:</p>
+<pre data-src="src/kernel.c#kmain"></pre>
+<ol>
+  <li><a data-ref="src/serial.c#serial_init"></a>: COM1 at 38400 baud, so everything after this can print.</li>
+  <li><a data-ref="src/interrupt.c#interrupts_init"></a>: GDT, IDT, PIC remap (only IRQ 0 and IRQ 4 unmasked), PIT at 100 Hz. The timer is now counting, but with IF = 0 its interrupt just waits.</li>
+  <li><a data-ref="src/memory.c#memory_init"></a> and <a data-ref="src/memory.c#mem_selftest"></a>: heap and stack pool ready, checked while still empty.</li>
+  <li><a data-ref="src/process.c#process_init"></a>: clears the table and makes the running code pid 0, the null process, <code>CURRENT</code>, priority 0, on the boot stack. From here on, <code>current</code> is never <code>NULL</code>.</li>
+  <li><a data-ref="src/scheduler.c#scheduler_init"></a>: prints the policy.</li>
+  <li><a data-ref="src/serial.c#serial_enable_rx_irq"></a>: the UART will now raise IRQ 4 when a byte arrives.</li>
+  <li><a data-ref="src/process.c#process_create"></a> for the shell, at <a data-ref="src/process.h#PRIO_MAX"></a> with an 8 KB stack. The shell becomes <code>READY</code>, and <code>process_create</code> calls <a data-ref="src/scheduler.c#sched_check_preempt"></a>, which sees priority 31 outrank 0 and switches to it <em>immediately</em>. The shell starts in <a data-ref="src/process.c#proc_bootstrap"></a>, which enables interrupts (the timer starts ticking here), prints its banner and prompt, and blocks in <a data-ref="src/serial.c#console_getc"></a>. That switches back to the null process, inside <code>process_create</code>, with the null process's own saved IF = 0.</li>
+  <li><a data-ref="src/interrupt.h#irq_enable"></a>: now the null process, too, runs with interrupts on. The comment above this line in <code>kmain</code> describes the same sequence.</li>
+    <li>The null loop: <a data-ref="src/process.c#process_reap"></a>, then <code>hlt</code> until the next interrupt, forever.</li>
+</ol>
+<p>The boot log of the current build:</p>
+<pre data-lang="sh">
+Hello from kacchiOS!
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+[mem] selftest passed (0 failures)
+[sched] priority + round robin, quantum 5 ticks (50 ms), aging on
+Running null process...
+
+kacchiOS shell (pid 1). Type 'help' for commands.
+kacchiOS&gt;
+</pre>
+
+<h2>Which process runs when</h2>
+<p>The rule is always the same, implemented by <a data-ref="src/scheduler.c#pick_next"></a> and <a data-ref="src/scheduler.c#resched"></a>: the <code>READY</code> or <code>CURRENT</code> process with the highest effective priority runs; equal priorities take turns every quantum. With the priorities the code uses, that gives:</p>
+<table>
+  <tr><th>Process</th><th>Priority</th><th>When it runs</th></tr>
+  <tr><td>shell, pid 1</td><td>31 (<code>PRIO_MAX</code>)</td><td>Whenever it has input to handle. It spends almost all its time <code>BLOCKED</code> in <code>console_getc</code>; a key press makes <a data-ref="src/serial.c#serial_irq"></a> mark it <code>READY</code>, and <a data-ref="src/interrupt.c#irq_handler"></a>'s call to <code>sched_check_preempt</code> switches to it at once.</td></tr>
+  <tr><td>demo processes</td><td>10 by default (<code>run &lt;demo&gt; [prio]</code>, 1 to 31); <code>run aging</code> uses 20 and 2</td><td>When the shell is blocked and nothing of higher effective priority is ready. Equal priorities share the CPU round robin; aging raises waiting ones by 1 every 10 ticks, at most to 30.</td></tr>
+  <tr><td>null, pid 0</td><td>0 (<code>PRIO_MIN</code>)</td><td>Only when nothing else is <code>READY</code>. It reaps terminated processes and halts the CPU. Aging skips it, and no other process may have priority 0.</td></tr>
+</table>
+<p>Because aging stops at <a data-ref="src/scheduler.h#AGING_CAP"></a> = 30, an aged demo can never outrank or tie the shell, so typing always gets through. A process that is <em>given</em> priority 31 shares the CPU with the shell round robin instead.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="concepts.html">OS concepts from zero</a></li>
+  <li><a href="boot-sequence.html">Life of a boot</a> and <a href="life-of-a-tick.html">Life of a timer tick</a>: the same structure in motion.</li>
+  <li><a href="constraints.html">Constraints and why</a>: why it is built this way.</li>
+  <li><a href="source.html">Source browser</a> and <a href="items.html">all indexed items</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

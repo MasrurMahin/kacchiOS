@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>src/boot.S and src/link.ld — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/boot.S and src/link.ld</h1>
+<p class="tagline">The first instructions the kernel runs, and the linker script that decides where every byte of the kernel lives in memory.</p>
+<p class="hatnote">For the whole boot in order, with the boot log, see <a href="boot-sequence.html">Life of a boot</a>.</p>
+
+<aside class="infobox" data-file="src/boot.S" data-title="boot.S" data-context="Entry point named by ENTRY(start) in link.ld">
+  <span data-row="Language">GNU assembler, AT&amp;T syntax, 32-bit</span>
+  <span data-row="Defines"><code>start</code>, the 16 KB boot stack</span>
+  <span data-row="Linker script"><a data-ref="src/link.ld"></a></span>
+  <span data-row="Load address"><code>0x00100000</code> (1 MB)</span>
+  <span data-row="Tests">Every boot in <a data-ref="tests/qemu_test.py"></a> runs it</span>
+</aside>
+
+<p class="lead">A C function cannot be the very first code that runs on a bare machine. It expects a stack, zeroed global variables, and a CPU in a known mode. <a data-ref="src/boot.S"></a> provides those three things in a dozen instructions and then calls <a data-ref="src/kernel.c#kmain"></a>. <a data-ref="src/link.ld"></a> tells the linker how to lay the kernel out in memory and exports the addresses that <code>boot.S</code> and the <a href="memory.html">memory manager</a> need.</p>
+
+<h2>Background: what a boot loader hands over</h2>
+<p>When a PC powers on, the CPU runs firmware (the BIOS) in 16-bit <i>real mode</i>. Something then has to load the kernel into RAM and switch the CPU to 32-bit <i>protected mode</i>. kacchiOS does not do this itself: it follows the <b>Multiboot</b> standard, and any Multiboot loader can start it. <code>make run</code> uses QEMU's built-in one (<code>-kernel kernel.elf</code>, <a data-ref="src/Makefile#run"></a>); GRUB would also work.</p>
+<p>A Multiboot loader promises this state when it jumps to the kernel's entry point:</p>
+<ul>
+<li>the CPU is in 32-bit protected mode with paging off, so addresses are physical addresses;</li>
+<li>the code and data segments cover all 4 GB (offset 0, limit 4 GB), but the GDT those segments came from may no longer be valid;</li>
+<li>the interrupt flag is clear (no interrupts);</li>
+<li><code>EAX</code> holds <code>0x2BADB002</code> and <code>EBX</code> the address of an information block;</li>
+<li><code>ESP</code> is undefined: there is no usable stack.</li>
+</ul>
+<p>Everything in <code>boot.S</code> follows from that list. It is short enough to read in full:</p>
+<pre data-src="src/boot.S" data-caption="The whole of boot.S"></pre>
+
+<h2>The Multiboot header</h2>
+<p>The loader recognizes a Multiboot kernel by a 12-byte header that must sit in the first 8192 bytes of the file, aligned to 4 bytes (<a data-ref="src/boot.S#~.section .multiboot"></a>):</p>
+<table>
+<thead><tr><th>Offset</th><th>Field</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>magic</td><td><code>0x1BADB002</code></td><td>"this is a Multiboot kernel"</td></tr>
+<tr><td>4</td><td>flags</td><td><code>0x00000000</code></td><td>requests nothing optional: no module alignment, no memory map, no video mode, and no load addresses in the header (bit 16 clear), so the loader reads them from the ELF headers</td></tr>
+<tr><td>8</td><td>checksum</td><td><code>-(magic + flags)</code> = <code>0xE4524FFE</code></td><td>chosen so that magic + flags + checksum = 0 (mod 2<sup>32</sup>); a random match is very unlikely</td></tr>
+</tbody>
+</table>
+<p>The header lives in its own section, <code>.multiboot</code>, so that the linker script can put it first (<a data-ref="src/link.ld#.text"></a>: <code>*(.multiboot)</code> comes before <code>*(.text*)</code>). In the built <code>kernel.elf</code> the header is the first 12 bytes of <code>.text</code>, at address <code>0x00100000</code> and file offset <code>0x1000</code>, well inside the first 8 KB. The bytes read <code>02 b0 ad 1b  00 00 00 00  fe 4f 52 e4</code> (little-endian).</p>
+<div class="callout warn"><b>If the header moves, the kernel stops booting</b><p>QEMU would refuse to load the file as a Multiboot kernel. Adding a large section before <code>.text</code>, or removing <code>*(.multiboot)</code> from the linker script, would push the header beyond the first 8 KB.</p></div>
+
+<h2>The boot stack</h2>
+<p><a data-ref="src/boot.S#stack_bottom"></a> and <a data-ref="src/boot.S#stack_top"></a> bracket 16384 bytes reserved with <code>.skip</code> in <code>.bss</code>, aligned to 16 bytes. Putting it in <code>.bss</code> means it costs nothing in the file: <code>.bss</code> only records a size. The x86 stack grows <i>downward</i> (<code>push</code> decrements <code>ESP</code> first), so <code>start</code> loads <code>ESP</code> with the <i>top</i> address.</p>
+<p>This stack outlives the boot. <a data-ref="src/process.c#process_init"></a> turns the running <code>kmain</code> into the null process (pid 0), which keeps using it forever. That is why the null process's <code>stack_base</code> is <code>NULL</code> and <a data-ref="src/process.c#process_stack_ok"></a> reports it as fine without checking a canary: this stack never came from the <a href="stacks.html">stack allocator</a>. Every other process gets its own stack from that allocator.</p>
+
+<h2><code>start</code>, line by line</h2>
+<table>
+<thead><tr><th>Instruction</th><th>What it does</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>cli</code></td><td>clears the interrupt flag</td><td>The loader already did, but the kernel does not rely on it. There is no IDT yet; an interrupt now would crash the machine. Interrupts stay off until the first process starts (<a href="boot-sequence.html">Life of a boot</a>, step 12).</td></tr>
+<tr><td><code>mov $stack_top, %esp</code></td><td>gives the CPU a stack</td><td><code>call</code> pushes a return address and C code keeps locals on the stack.</td></tr>
+<tr><td><code>mov $__bss_start, %edi</code><br><code>mov $__bss_end, %ecx</code><br><code>sub %edi, %ecx</code></td><td><code>EDI</code> = first byte of <code>.bss</code>, <code>ECX</code> = its length</td><td>The two symbols come from the linker script. <code>$</code> means "the address itself", which for a linker symbol is its value.</td></tr>
+<tr><td><code>xor %al, %al</code></td><td><code>AL</code> = 0</td><td>the byte value to store</td></tr>
+<tr><td><code>cld</code></td><td>clears the direction flag (<code>DF</code>)</td><td>With <code>DF = 0</code>, <code>stosb</code> increments <code>EDI</code>; with <code>DF = 1</code> it would decrement it and wipe memory <i>below</i> <code>.bss</code>. The Multiboot standard does not say what <code>DF</code> is at entry, so the kernel sets it. The C compiler also assumes <code>DF = 0</code> at every function call.</td></tr>
+<tr><td><code>rep stosb</code></td><td>stores <code>AL</code> at <code>[EDI]</code>, increments <code>EDI</code>, repeats <code>ECX</code> times</td><td>C requires uninitialized globals to start at zero. See below.</td></tr>
+<tr><td><code>call kmain</code></td><td>enters the C kernel</td><td><a data-ref="src/kernel.c#kmain"></a> never returns: it ends in the null process's loop.</td></tr>
+<tr><td><code>.halt: cli; hlt; jmp .halt</code></td><td>stops the CPU for good</td><td>A safety net if <code>kmain</code> ever returned. <code>jmp</code> covers a non-maskable interrupt waking the <code>hlt</code>.</td></tr>
+</tbody>
+</table>
+
+<h3>Why clear BSS by hand</h3>
+<p>The C standard says that a global such as <code>static uint32_t rx_head;</code> starts at 0. The compiler does not emit zeros for it; it places the variable in <code>.bss</code>, and the ELF file records only how big <code>.bss</code> is. Something must zero that memory at run time. On Linux, the kernel's program loader does it. Here there is no program loader that the kernel trusts to have done it, so <code>start</code> clears <code>__bss_start</code> to <code>__bss_end</code> itself. In the current build that is <code>0x00104940</code> to <code>0x001094a8</code>, 19304 bytes, of which 16384 are the boot stack.</p>
+<p>Code all over the kernel depends on this: the <a data-ref="src/process.c#proctab"></a> slots before <code>process_init</code>, <code>current</code>, the serial ring buffer indexes <a data-ref="src/serial.c#rx_head"></a> and <a data-ref="src/serial.c#rx_tail"></a>, the scheduler's <code>ticks</code> and <code>switches</code>, and the IDT and GDT arrays themselves.</p>
+<div class="callout"><b>Clearing BSS also clears the stack it is running on</b><p>The boot stack is inside <code>.bss</code>, and <code>ESP</code> is set before the clear. That is safe because nothing has been pushed yet: the clear writes zeros over an empty stack, and <code>call kmain</code> comes after it.</p></div>
+
+<h2>The linker script</h2>
+<p>A linker combines the object files (<code>boot.o</code>, <code>kernel.o</code>, …) into one program. On a normal OS it uses a default layout. A kernel must choose its own, because it decides where it lives in physical memory. <a data-ref="src/link.ld"></a> is passed with <code>-T link.ld</code> (<a data-ref="src/Makefile#kernel.elf"></a>):</p>
+<pre data-src="src/link.ld" data-caption="The whole of link.ld"></pre>
+
+<dl class="defs">
+<dt><code>OUTPUT_FORMAT(elf32-i386)</code>, <code>ENTRY(start)</code></dt>
+<dd>Produce a 32-bit x86 ELF file whose entry point is the label <a data-ref="src/boot.S#start"></a>. The Multiboot loader jumps to that address.</dd>
+<dt><code>. = 1M;</code></dt>
+<dd><code>.</code> is the <i>location counter</i>, the address the next section will get. Starting at 1 MB (<code>0x00100000</code>) keeps the kernel out of the first megabyte, which on a PC holds the real-mode interrupt table, BIOS data, video memory (<code>0xA0000</code>–<code>0xBFFFF</code>) and the BIOS ROM. Because paging is off, these addresses are physical, and the loader places each section exactly there.</dd>
+<dt><a data-ref="src/link.ld#.text"></a></dt>
+<dd>The Multiboot header first, then all code (<code>.text*</code>) and read-only data such as string literals (<code>.rodata*</code>).</dd>
+<dt><a data-ref="src/link.ld#.data"></a></dt>
+<dd>Initialized globals, for example <code>isr_stub_table</code> in <a data-ref="src/isr.S#isr_stub_table"></a>.</dd>
+<dt><a data-ref="src/link.ld#.bss"></a></dt>
+<dd>Zero-initialized globals. <code>*(COMMON)</code> collects "common" symbols, a legacy form some compilers use for uninitialized globals. <a data-ref="src/link.ld#__bss_start"></a> and <a data-ref="src/link.ld#__bss_end"></a> are set to the location counter before and after, which is how <code>boot.S</code> knows what to clear.</dd>
+<dt><code>. = ALIGN(4096);</code> and <a data-ref="src/link.ld#__kernel_end"></a></dt>
+<dd>Round the location counter up to the next 4 KB boundary and record it. Everything from here on is free RAM that the kernel image does not use. The comment "Students will use memory beyond this point" is where the memory manager now lives.</dd>
+</dl>
+
+<h3>The layout in the current build</h3>
+<p>From <code>i686-elf-objdump -h</code> and <code>i686-elf-nm</code> on <code>src/kernel.elf</code>. The addresses move a little whenever the code changes.</p>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 720 300" role="img" aria-label="Physical memory layout from 1 MB: text, data, bss, heap, stacks">
+  <text class="small" x="20" y="22">ADDRESS</text>
+  <text class="mono" x="20" y="52">0x00100000</text>
+  <rect class="box" x="140" y="34" width="300" height="40" rx="6"/><text class="title" x="156" y="58">.text</text><text class="small" x="230" y="58">Multiboot header, code, rodata</text>
+  <text class="mono" x="20" y="92">0x0010485c</text>
+  <rect class="box" x="140" y="76" width="300" height="24" rx="6"/><text class="title" x="156" y="93">.data</text>
+  <text class="mono" x="20" y="120">0x00104940</text>
+  <rect class="box ctx" x="140" y="104" width="300" height="56" rx="6"/><text class="title" x="156" y="126">.bss</text><text class="small" x="156" y="146">boot stack (16 KB), proctab, rx_buf, gdt, idt …</text>
+  <text class="mono" x="20" y="180">0x001094a8</text><text class="small" x="460" y="180">__bss_end, then padding to 4 KB</text>
+  <text class="mono" x="20" y="208">0x0010a000</text>
+  <a href="memory.html"><rect class="box" x="140" y="192" width="300" height="40" rx="6"/><text class="title" x="156" y="216">heap, 1 MB</text></a>
+  <text class="mono" x="20" y="252">0x0020a000</text>
+  <a href="stacks.html"><rect class="box" x="140" y="236" width="300" height="40" rx="6"/><text class="title" x="156" y="260">stack pool, 64 × 4 KB</text></a>
+  <text class="mono" x="20" y="292">0x0024a000</text>
+  <text class="small" x="460" y="120">__bss_start</text>
+  <text class="small" x="460" y="208">__kernel_end = heap_start</text>
+  <text class="small" x="460" y="252">stack_region</text>
+</svg>
+</div>
+<figcaption>The kernel image (white and shaded boxes) ends at <code>__kernel_end</code>; the memory manager carves the heap and the stack pool out of the RAM after it. The boxes are not to scale. Click the heap or the stacks to open their pages.</figcaption>
+</figure>
+
+<h2>How the memory manager uses <code>__kernel_end</code></h2>
+<p>A symbol defined in a linker script has an address but no storage. C can only see it as a declared object, so <a data-ref="src/memory.c#~extern char __kernel_end[]"></a> declares it as an array of unknown size; the array's name then <i>is</i> the address, and nobody reads the bytes there. <a data-ref="src/memory.c#memory_init"></a> starts the heap at that address, rounded up to 4 KB (it already is, because of the <code>ALIGN(4096)</code>), and puts the stack pool right after the 1 MB heap:</p>
+<pre data-src="src/memory.c#memory_init"></pre>
+<p>The boot log shows the result:</p>
+<pre>
+[mem] heap   0x0010a000 - 0x0020a000 (1024 KB)
+[mem] stacks 0x0020a000 - 0x0024a000 (64 slots x 4 KB)
+</pre>
+<div class="callout why"><b>Why derive the heap from a linker symbol</b><p>Hard-coding "the heap starts at 2 MB" would break silently the day the kernel grows past 2 MB: the heap would overwrite code. With <code>__kernel_end</code>, the heap always starts right after whatever the kernel actually occupies. The memory manager does not check the top end: it assumes RAM up to <code>0x0024a000</code> exists, which is true with QEMU's <code>-m 64M</code>.</p></div>
+
+<h2>Build and inspect</h2>
+<pre data-lang="sh">
+make -C src                               # assembles boot.S with i686-elf-as --32
+i686-elf-objdump -h src/kernel.elf        # section addresses and sizes
+i686-elf-nm -n src/kernel.elf | grep -E '__bss|__kernel_end|stack_top|start$'
+i686-elf-objdump -s -j .text --start-address=0x100000 --stop-address=0x10000c src/kernel.elf
+</pre>
+<p><code>.S</code> files are passed straight to the assembler (<a data-ref="src/Makefile#~%.o: %.S"></a>), not through the C preprocessor, so they cannot use <code>#include</code> or <code>#define</code>. GNU <code>as</code> accepts the <code>/* */</code> comments they use.</p>
+
+<h2>See also</h2>
+<ul>
+<li><a href="boot-sequence.html">Life of a boot</a>: these instructions in the context of the whole start-up.</li>
+<li><a href="interrupts.html">src/interrupt.c and src/isr.S</a>: the GDT that replaces the loader's, and the IDT.</li>
+<li><a href="memory.html">Heap allocator</a> and <a href="stacks.html">stack allocator</a>: what lives after <code>__kernel_end</code>.</li>
+<li><a href="kernel-shell.html">kernel.c and shell.c</a>: <code>kmain</code>, which <code>start</code> calls.</li>
+<li><a href="building.html">Build, run, debug</a>: the toolchain and QEMU flags.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
