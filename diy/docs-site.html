@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>This documentation — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>This documentation</h1>
+<p class="tagline">How the pages in <code>diy/</code> know about the code, how they are checked, and how they get published.</p>
+
+<aside class="infobox" data-file="diy/build.ts" data-title="diy/" data-context="Run from the repository root: bun diy/build.ts">
+  <span data-row="Runtime"><a data-ref="diy/assets/app.js"></a></span>
+  <span data-row="Output"><code>diy/assets/data.js</code>, <code>diy/assets/live.js</code> (generated, git-ignored)</span>
+  <span data-row="Published">GitHub Pages, by <code>.github/workflows/pages.yml</code></span>
+  <span data-row="Dependencies">Bun to build; nothing at run time</span>
+</aside>
+
+<h2 id="this-documentation">This documentation</h2>
+<p class="lead">The site is built like a compiler's documentation tool. A generator, <a data-ref="diy/build.ts"></a>, reads every source file, indexes its declarations, and writes the result to one data file. The pages are plain hand-written HTML; a small runtime, <a data-ref="diy/assets/app.js"></a>, turns their code references into links, previews and embedded code using that data. There is no server, no bundler and no framework, so the site works opened straight from disk and on GitHub Pages alike.</p>
+
+<table>
+<thead><tr><th>File</th><th>Role</th></tr></thead>
+<tbody>
+<tr><td><a data-ref="diy/build.ts"></a></td><td>The generator. Run it after changing code or pages; it fails on a broken reference.</td></tr>
+<tr><td><code>diy/assets/data.js</code></td><td>Generated: every source file's text, the symbol index, the include graph, resolved references and the search index.</td></tr>
+<tr><td><code>diy/assets/live.js</code></td><td>Generated, and empty here (<code>window.LIVE = {}</code>). kacchiOS has no live demos: its code runs on bare x86, not in a browser.</td></tr>
+<tr><td><a data-ref="diy/assets/app.js"></a></td><td>The runtime: frame, navigation, highlighter, code links, hover previews, infoboxes, search, steppers, source browser, items index.</td></tr>
+<tr><td><a data-ref="diy/assets/style.css"></a></td><td>Styles for light and dark mode.</td></tr>
+<tr><td><code>diy/*.html</code></td><td>The pages. <code>source.html</code> and <code>items.html</code> are almost empty shells that the runtime fills.</td></tr>
+</tbody>
+</table>
+
+<div class="callout why"><b>Why a classic script and not JSON</b><p>Browsers refuse <code>fetch()</code> and module scripts on <code>file://</code> pages. A plain <code>&lt;script src="assets/data.js"&gt;</code> still loads, so the generator writes <code>window.DOCS = {…};</code> instead of a JSON file, and <code>app.js</code> is one function wrapped in <code>(() =&gt; { … })()</code> rather than a module.</p></div>
+
+<h2>The generator: build.ts</h2>
+<pre data-lang="sh">
+bun diy/build.ts
+# 30 files, 408 symbols, 293 references, 26 pages (at 9e490c1)
+</pre>
+<p>It runs with Bun because Bun runs TypeScript directly and has a shell (<code>$</code>) and file API built in; it imports nothing outside Bun and Node's standard modules.</p>
+
+<h3>1. Collect the files</h3>
+<pre data-src="diy/build.ts#files"></pre>
+<p><a data-ref="diy/build.ts#walk"></a> lists every file under the repository root, so the generator needs no git and a file is documented as soon as it exists. It skips the <a data-ref="diy/build.ts#SKIP_DIRS"></a> folders and files matching <a data-ref="diy/build.ts#SKIP_FILE"></a>: build output (<code>*.o</code>, <code>kernel.elf</code>), PDFs, archives and <code>.DS_Store</code>. Of <code>diy/</code> itself only <a data-ref="diy/build.ts#DIY_SOURCES"></a> is kept: the pages and the generated data are not source code. <a data-ref="diy/build.ts#lang"></a> maps each file name to a language: <code>Makefile</code> to <code>make</code>, <code>.c</code> and <code>.h</code> to <code>c</code>, <code>.S</code> to <code>asm</code>, <code>.ld</code>, <code>.py</code>, <code>.yml</code> and so on.</p>
+
+<h3>2. Mask comments and strings</h3>
+<pre data-src="diy/build.ts#mask"></pre>
+<p>Every scanner works on a masked copy of the text in which comments, string literals and character literals are replaced by spaces. Newlines are kept, so line numbers do not move. A brace inside <code>"{"</code> or a <code>/* } */</code> comment can then never confuse the brace counting. <a data-ref="diy/build.ts#docAbove"></a> reads the <em>original</em> text to pick up the comment block right above a declaration (<code>/* … */</code>, consecutive <code>//</code> lines, or <code>#</code> lines in Makefiles and Python), which becomes the symbol's description in previews and in the source browser.</p>
+
+<h3>3. Index the symbols</h3>
+<p>Each language has a small line-based scanner. They are heuristics written for this codebase's style, not parsers; that is enough because the code is consistently formatted, and the build fails loudly if a reference stops resolving.</p>
+<table>
+<thead><tr><th>Scanner</th><th>Files</th><th>What it records</th></tr></thead>
+<tbody>
+<tr><td><a data-ref="diy/build.ts#symbolsOfC"></a></td><td><code>.c</code>, <code>.h</code></td><td><code>#define</code> macros (with <code>\</code> continuation lines); <code>typedef</code>s, named by the last identifier before <code>;</code> or by the name of a function pointer; the constants of a <code>typedef enum</code> as <code>variant</code>s with the enum as parent; <code>struct name {</code>; functions (<code>function</code> when a body follows, <code>proto</code> when <code>;</code> does) with parameter lists joined across lines; global variables. Only declarations at brace depth 0 count, and each declaration's body is skipped so its contents are not rescanned. <code>#include</code> and <code>extern</code> lines are skipped. "Exported" means: declared in a header, or not <code>static</code>.</td></tr>
+<tr><td><a data-ref="diy/build.ts#symbolsOfAsm"></a></td><td><code>.S</code></td><td>Labels (<code>name:</code> at the start of a line), exported when named by <code>.global</code>/<code>.globl</code>, and <code>.macro</code> blocks. A label's range runs to the next label, blank line, or <code>.section</code>/<code>.macro</code>/<code>.global</code> directive. Local labels such as <code>.halt</code> start with a dot and are not indexed.</td></tr>
+<tr><td><a data-ref="diy/build.ts#symbolsOfMake"></a></td><td><code>Makefile</code></td><td>Variables (<code>NAME =</code>, <code>:=</code>, <code>?=</code>, <code>+=</code>, with continuation lines) and named targets with their recipe lines. <code>.PHONY</code> and pattern rules such as <code>%.o: %.c</code> are skipped; reach those with a <code>~text</code> reference.</td></tr>
+<tr><td><a data-ref="diy/build.ts#symbolsOfLd"></a></td><td><code>.ld</code></td><td>Symbols assigned from the location counter (<code>__bss_start = .;</code>) and output sections (<code>.text :</code>).</td></tr>
+<tr><td><a data-ref="diy/build.ts#symbolsOfPy"></a></td><td><code>.py</code></td><td>Top-level <code>def</code>s (to the end of the indented block) and <code>UPPER_CASE =</code> constants (to the closing bracket when the value spans lines).</td></tr>
+<tr><td><a data-ref="diy/build.ts#symbolsOfTs"></a></td><td><code>.ts</code>, <code>.js</code></td><td><code>function</code>, <code>const</code>, <code>let</code> and <code>type</code> declarations at the top level or indented two spaces (the body of <code>app.js</code>'s wrapper function). A declaration inside a function becomes a local with that function as parent: <a data-ref="diy/build.ts#symbolsOfC.lines"></a>.</td></tr>
+</tbody>
+</table>
+<p>Other languages (YAML, CSS, Markdown, HTML) get no symbols. Reference them by line text or line numbers.</p>
+<div class="callout warn"><b>Duplicate names resolve to the first one</b><p>The Makefile defines <code>CC</code>, <code>LD</code> and <code>AS</code> twice, once per branch of the <code>ifneq</code>. A reference by name finds the first: <a data-ref="src/Makefile#CC"></a> is the cross-compiler line. To point at the second, or at a pattern rule, use line text: <a data-ref="src/Makefile#~%.o: %.S">%.o: %.S</a>.</p></div>
+
+<h3>4. The include graph</h3>
+<pre data-src="diy/build.ts#L302-L308"></pre>
+<p>For every C file, each <code>#include "…"</code> is resolved relative to the file's directory. Infoboxes and the source browser show this as "Imports" and, reading the graph backwards, "Imported by". Angle-bracket includes are not recorded; the kernel has none, since <code>-nostdinc</code> forbids them anyway.</p>
+
+<h3>5. Resolve every reference</h3>
+<pre data-src="diy/build.ts#resolve"></pre>
+<p>Every <code>data-ref=&quot;…&quot;</code> and <code>data-src=&quot;…&quot;</code> in every page goes through <a data-ref="diy/build.ts#resolve"></a>. The part before <code>#</code> must be a file the generator collected; the part after it selects lines:</p>
+<pre data-lang="html">
+&lt;a data-ref="src/memory.c"&gt;&lt;/a&gt;                     the whole file
+&lt;a data-ref="src/memory.c#kmalloc"&gt;&lt;/a&gt;             a symbol (link text defaults to its name)
+&lt;a data-ref="src/process.h#pstate_t.PR_READY"&gt;&lt;/a&gt; an enum variant: Parent.name
+&lt;a data-ref="diy/build.ts#resolve.dot"&gt;&lt;/a&gt;         a local inside a function
+&lt;a data-ref="src/Makefile#run"&gt;&lt;/a&gt;                 a Makefile target or variable
+&lt;a data-ref="tests/qemu_test.py#STEPS"&gt;&lt;/a&gt;         a Python constant or function
+&lt;a data-ref="src/memory.c#L200-L220"&gt;&lt;/a&gt;           lines (they drift when code changes)
+&lt;a data-ref="src/shell.c#~power off (QEMU)"&gt;&lt;/a&gt;    the first line containing the text
+&lt;pre data-src="src/memory.c#mem_selftest"&gt;&lt;/pre&gt;   embed the code, with line numbers
+&lt;pre data-lang="sh"&gt;make run&lt;/pre&gt;              highlight a snippet (sh, yaml, c, html, …)
+&lt;aside class="infobox" data-file="src/memory.c"&gt;&lt;/aside&gt;   file infobox
+</pre>
+<p>A name with a dot is first tried as <code>Parent.name</code>, then as a whole name, which is how <a data-ref="src/Makefile#kernel.elf"></a> resolves to the target named <code>kernel.elf</code>. A reference that resolves is stored with its file and line range in <code>refs</code>; one that does not is added to the list of broken references with the reason ("no such file", "no symbol", "no line contains", "line N is past the end").</p>
+<p>The same pass builds the search index: each page's <code>h1</code>, and each <code>h2</code> and <code>h3</code> with its <code>id</code> (or a slug of its text, the same slug <code>app.js</code> gives it). Then every link of the form <code>href=&quot;page.html&quot;</code>, <code>href=&quot;page.html#anchor&quot;</code> or <code>href=&quot;#anchor&quot;</code> is checked against the pages and ids that exist. Links to <code>source.html</code> are skipped, since its anchors are file paths. External links are not checked.</p>
+<div class="callout warn"><b>Put <code>id</code> first in a heading</b><p>The heading pattern only recognizes <code>&lt;h2 id=&quot;…&quot;&gt;</code> with <code>id</code> as the first attribute. Any other <code>id=&quot;…&quot;</code> on the page still counts as a link target, so links work either way, but search uses the slug instead of the id.</p></div>
+
+<h3>6. Write the data, or fail</h3>
+<p>The generator writes <code>diy/assets/data.js</code> (commit hash, build time, files, symbols, imports, refs, search) and a <code>live.js</code> with an empty <code>window.LIVE</code>, prints one summary line, and then, if anything was broken, prints the list and exits with status 1. For example (the second line is what a typo in this page would produce):</p>
+<pre data-lang="sh">
+44 broken reference(s):
+  index.html: link to missing page concepts.html
+  testing.html: src/memory.c#mem_selftst: no symbol mem_selftst in src/memory.c
+</pre>
+<p>Because the data is written before the check, the site still opens after a failing build; links that still do not resolve are marked broken, with a tooltip. The exit status is what stops publication.</p>
+
+<h2>The runtime: app.js</h2>
+<p><a data-ref="diy/assets/app.js"></a> runs at the end of every page, after <code>data.js</code>. If <code>window.DOCS</code> is missing it puts one line at the top of the page telling you to run the generator, and stops.</p>
+<dl class="defs">
+  <dt>Frame and navigation: <a data-ref="diy/assets/app.js#frame"></a></dt>
+  <dd>Moves the page's <code>&lt;article&gt;</code> into a three-column layout: the sidebar built from <a data-ref="diy/assets/app.js#NAV"></a> (the current page highlighted; a <b>NEW</b> badge marks pages about files that did not exist in the original kacchiOS, from <a data-ref="diy/build.ts#newFiles"></a>, which compares base names against <a data-ref="diy/build.ts#UPSTREAM"></a>, the file list of the original kacchiOS), the article with a footer naming the commit and build time, and an "On this page" column built from the <code>h2</code> and <code>h3</code> headings with a scroll spy. Headings without an <code>id</code> get one from <a data-ref="diy/assets/app.js#slug"></a>. Tables are wrapped so they scroll sideways on narrow screens. The top bar has search, the editor picker (on disk only) and the dark-mode toggle, remembered in <code>localStorage</code>.</dd>
+  <dt>Highlighter: <a data-ref="diy/assets/app.js#tokenize"></a></dt>
+  <dd>A small tokenizer per language. C and linker scripts: comments, preprocessor lines, strings, numbers, keywords, <code>*_t</code> types, function calls and <code>.</code>/<code>-&gt;</code> fields. Assembly: comments, strings, <code>%registers</code>, <code>$immediates</code>, numbers, directives, labels, and the mnemonic at the start of each line. TypeScript and JavaScript: including template literals and the regex-versus-division guess. CSS, HTML and JSON have rule tables; shell, YAML, Makefile and Python share the shell rules. <a data-ref="diy/assets/app.js#highlight"></a> splits the tokens into lines so <a data-ref="diy/assets/app.js#codeBlock"></a> can number them.</dd>
+  <dt>References and hover: <a data-ref="diy/assets/app.js#wireRefs"></a></dt>
+  <dd>Every element with <code>data-ref</code> becomes a link to its target, with empty text filled in from the symbol name. Hovering or focusing one for 280 ms opens a preview (<a data-ref="diy/assets/app.js#showPop"></a>) with the location, the symbol's comment and up to 29 lines of code. A reference the last build did not see is looked up in the symbol index directly by <a data-ref="diy/assets/app.js#target"></a>; if that fails too, it is marked broken.</dd>
+  <dt>Embedded code: <a data-ref="diy/assets/app.js#embedSources"></a></dt>
+  <dd><code>&lt;pre data-src&gt;</code> becomes a figure with the file and line range, "View in docs" and "Open in" links, numbered lines, and an optional caption. <code>&lt;pre data-lang&gt;</code> is highlighted without line numbers.</dd>
+  <dt>Infobox: <a data-ref="diy/assets/app.js#infoboxes"></a></dt>
+  <dd>Fills <code>&lt;aside class="infobox" data-file&gt;</code> with the file's line count, number of top-level items, exported symbols, imports and importers, plus any <code>data-row</code> rows the page wrote.</dd>
+  <dt>Search: <a data-ref="diy/assets/app.js#openSearch"></a></dt>
+  <dd>Opened with <kbd>/</kbd>, <kbd>s</kbd>, or <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>K</kbd>. Scores every entry of the search index: exact match, then prefix, then substring, then all words present; pages and sections get a bonus. Arrow keys move, Enter opens.</dd>
+  <dt>Source browser: <a data-ref="diy/assets/app.js#sourcePage"></a></dt>
+  <dd><code>source.html#path:start-end</code> shows one file with line numbers, the selected range highlighted, the file's leading comment, an outline of its symbols, and its imports. Clicking a line number selects it (shift-click for a range); clicking an identifier runs <a data-ref="diy/assets/app.js#findRefs"></a>, which lists every line in the project containing that word. Without a file in the hash, <a data-ref="diy/assets/app.js#renderTree"></a> lists all files by directory.</dd>
+  <dt>All items: <a data-ref="diy/assets/app.js#itemsPage"></a></dt>
+  <dd>Fills <a href="items.html">items.html</a> with every symbol, filterable by name, kind, exported-only, locals and enum variants, and the <code>tests/</code> directory.</dd>
+  <dt>Steppers: <a data-ref="diy/assets/app.js#steppers"></a></dt>
+  <dd>Adds Back, Play and Next controls to a <code>.stepper</code>, and lights the diagram elements named in each step's <code>data-lit</code>.</dd>
+</dl>
+
+<h3 id="local-vs-published">On disk versus published</h3>
+<pre data-src="diy/assets/app.js#L93-L98"></pre>
+<p><a data-ref="diy/assets/app.js#LOCAL"></a> is true when the page was opened from <code>file://</code>. Then <a data-ref="diy/assets/app.js#editorUrl"></a> makes code links open your editor at the exact line, through a URL such as <code>vscode://file/&lt;repository&gt;/src/memory.c:73:1</code>. The repository path is <a data-ref="diy/assets/app.js#ROOT"></a>, taken from the page's own location (everything before <code>/diy/</code>). The picker in the top bar switches between VS Code, VS Code Insiders, Cursor and Windsurf. On <code>http</code> or <code>https</code>, which is the published site at <code>shu-vro.github.io/kacchiOS</code>, nobody has the files on disk, so the same links open the <a href="source.html">source browser</a> instead, and its button links to the file on GitHub.</p>
+
+<h2>Publishing: the GitHub Pages workflow</h2>
+<pre data-src=".github/workflows/pages.yml"></pre>
+<ol>
+  <li><b>Trigger.</b> Every push to <code>main</code>, or a manual run (<code>workflow_dispatch</code>). <code>concurrency: pages</code> with <code>cancel-in-progress: true</code> means a newer push cancels an older run still in progress.</li>
+  <li><b>Build the kernel.</b> Installs <code>gcc-multilib</code> on the Ubuntu runner and runs <code>make -C src</code>, which uses the host <code>gcc -m32</code> fallback (see <a href="building.html">Build, run, debug</a>). The docs do not need <code>kernel.elf</code>; this step exists so that code that no longer compiles cannot be published with documentation describing it. The QEMU test is not run, since QEMU is not installed.</li>
+  <li><b>Generate the data.</b> <code>bun diy/build.ts</code>. A broken reference exits with status 1 and fails the job. <code>data.js</code> is git-ignored, so this is the only place the published copy comes from.</li>
+  <li><b>Upload.</b> <code>actions/upload-pages-artifact</code> packs the whole <code>diy/</code> directory, generated files included.</li>
+  <li><b>Deploy.</b> A second job, which waits for the first (<code>needs: build</code>), publishes the artifact with <code>actions/deploy-pages</code>. The <code>pages: write</code> and <code>id-token: write</code> permissions let it do so; the deployment URL appears on the run's <code>github-pages</code> environment.</li>
+</ol>
+
+<h2>Adding a page</h2>
+<ol>
+  <li>Copy an existing page such as this one. Keep the <code>&lt;head&gt;</code>, the empty-except-<code>&lt;article&gt;</code> body and the three scripts at the end exactly as they are. Change the <code>&lt;title&gt;</code>, the <code>&lt;h1&gt;</code> and the article.</li>
+  <li>Add it to <a data-ref="diy/assets/app.js#NAV"></a>, or it will not appear in the sidebar. The generator finds it on its own: every <code>.html</code> file in <code>diy/</code> is a page.</li>
+  <li>Back claims with <code>data-ref</code> links, prefer symbol names and <code>~text</code> to line numbers, and embed short files whole with <code>&lt;pre data-src&gt;</code>.</li>
+  <li>Link to it from the pages that should lead to it.</li>
+  <li>Run <code>bun diy/build.ts</code> until it reports no broken reference, then open the page from disk and hover a few links.</li>
+</ol>
+
+<div class="callout tip"><b>The rule</b><p>Change code that a page explains → update the page in the same change. The generator must pass. It catches a renamed or deleted function, file or heading; it cannot catch a page that still names the right function but describes what it used to do. That part is on the person changing the code.</p></div>
+
+<h2>Limitations</h2>
+<ul>
+  <li>The scanners are line-based. A declaration written in an unusual style (a return type on its own line, a function-like macro used as a declaration) may not be indexed, or may get the wrong range.</li>
+  <li>Line-number references (<code>#L10-L20</code>) are checked only against the length of the file, not against what is on those lines.</li>
+  <li>Text inside <code>&lt;pre&gt;</code> snippets is not checked, except that any <code>data-ref=&quot;…&quot;</code> or <code>href=&quot;….html&quot;</code> written in it with plain quotes is checked like a real one.</li>
+</ul>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="building.html">Build, run, debug</a>: the kernel build the workflow runs first.</li>
+  <li><a href="testing.html">Testing</a>: the other check that should pass before a push.</li>
+  <li><a href="items.html">All items</a> and <a href="source.html">Source browser</a>: the generator's output, browsed.</li>
+  <li><a href="index.html">Overview</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

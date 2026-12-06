@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kernel library — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>src/string.c, src/io.h, src/types.h</h1>
+<p class="tagline">The few pieces of a C library a kernel without libc needs: string and memory helpers, fixed-width types with the OK/SYSERR convention, and inline assembly for port I/O.</p>
+
+<aside class="infobox" data-file="src/string.c" data-title="string.c" data-context="process.c (memset, strncpy_safe), shell.c (strcmp, atoi)">
+  <span data-row="Headers"><code>string.h</code>, <code>io.h</code>, <code>types.h</code></span>
+  <span data-row="Built with"><code>-ffreestanding -nostdinc -fno-builtin</code></span>
+  <span data-row="Tests">none directly; exercised by every boot and by <a href="testing.html">tests/qemu_test.py</a></span>
+</aside>
+
+<p class="lead">A normal C program gets <code>strlen</code>, <code>memset</code>, <code>uint32_t</code> and friends from the C library and its headers. The kernel is compiled with <code>-nostdinc</code> (no system headers at all) and linked without any library, because the host's C library assumes an operating system underneath: it calls into Linux or macOS for memory and I/O. So kacchiOS brings its own minimal versions. They are deliberately simple byte-by-byte loops; nothing in the kernel copies enough data for speed to matter.</p>
+
+<h2>Why the kernel needs its own functions</h2>
+<p>Two reasons. First, the kernel's own code calls them: <a data-ref="src/process.c#process_init"></a> clears the process table with <a data-ref="src/string.c#memset"></a>, <a data-ref="src/process.c#process_create"></a> copies the name with <a data-ref="src/string.c#strncpy_safe"></a>, and the shell parses commands with <a data-ref="src/string.c#strcmp"></a> and <a data-ref="src/string.c#atoi"></a>.</p>
+<p>Second, the <em>compiler</em> may call them even where the source does not. GCC is allowed to turn a large struct assignment, a big zero-initializer or a copy loop into a call to <code>memcpy</code> or <code>memset</code>, even in freestanding mode. If those symbols were missing, the link would fail with "undefined reference to memset" in code that never mentions it. The comment above <code>memset</code> in <code>string.c</code> says exactly this.</p>
+<pre data-lang="sh">
+CFLAGS = -m32 -ffreestanding -O2 -g -Wall -Wextra -nostdinc \
+         -fno-builtin -fno-stack-protector -fno-pie -fno-pic -I.
+</pre>
+<dl class="defs">
+  <dt><code>-ffreestanding</code></dt><dd>There is no hosted environment: <code>main</code> is not special and the standard library may be absent.</dd>
+  <dt><code>-nostdinc</code></dt><dd>Do not search the system include directories. <code>#include "string.h"</code> can only find <code>src/string.h</code> (through <code>-I.</code>), never the host's <code>&lt;string.h&gt;</code>.</dd>
+  <dt><code>-fno-builtin</code></dt><dd>Do not treat <code>strlen</code>, <code>memcpy</code> and the rest as compiler built-ins; calls to them go to these functions.</dd>
+</dl>
+<div class="callout"><b>Checked in this build</b><p>A known trap is that GCC can recognize the byte loop <em>inside</em> <code>memset</code> as "a memset" and replace it with a call to <code>memset</code>, which recurses forever. The disassembly of <code>string.o</code> built by <code>make</code> shows a plain store loop in <code>memset</code>, so this build is not affected. Only two calls to <code>memset</code> appear in <code>kernel.elf</code>, both written explicitly in <code>process.c</code>.</p></div>
+
+<h2>string.c</h2>
+<pre data-src="src/string.c"></pre>
+
+<h3>strlen, strcmp, strcpy</h3>
+<p><a data-ref="src/string.c#strlen"></a> counts bytes up to the terminating <code>'\0'</code>. It has no limit: an unterminated string reads on until it happens to find a zero byte.</p>
+<p><a data-ref="src/string.c#strcmp"></a> advances while the characters match and the first string has not ended, then returns the difference of the first differing bytes, compared as <code>unsigned char</code>. Only the sign matters: 0 for equal, negative if <code>str1</code> sorts first. That is why the shell writes <code>!strcmp(c, "help")</code> for "equals". Comparing as unsigned makes bytes above 127 sort after ASCII, as the C standard requires; with a signed <code>char</code> they would be negative.</p>
+<p><a data-ref="src/string.c#strcpy"></a> copies including the terminator, with no bound. Nothing in the kernel calls it; the bounded version below is used instead.</p>
+
+<h3>strncpy_safe</h3>
+<pre data-src="src/string.c#strncpy_safe"></pre>
+<p>The standard <code>strncpy</code> has two well-known traps: if the source is too long it leaves the destination <em>without</em> a terminator, and if it is short it pads the rest with zeros. <a data-ref="src/string.c#strncpy_safe"></a> copies at most <code>n - 1</code> characters and then <b>always</b> writes <code>'\0'</code>. With <code>PNAME_LEN</code> 16, a process name is cut to 15 characters and stays a valid string, so <code>ps</code> can print it with <code>%s</code> safely.</p>
+<table>
+<thead><tr><th>Call</th><th>Result in <code>dest</code></th></tr></thead>
+<tbody>
+<tr><td><code>strncpy_safe(d, "shell", 16)</code></td><td><code>"shell"</code></td></tr>
+<tr><td><code>strncpy_safe(d, "a_very_long_process_name", 16)</code></td><td><code>"a_very_long_pro"</code> (15 characters + <code>'\0'</code>)</td></tr>
+<tr><td><code>strncpy_safe(d, "", 16)</code></td><td><code>""</code></td></tr>
+<tr><td><code>strncpy_safe(d, "x", 1)</code></td><td><code>""</code>: room only for the terminator</td></tr>
+<tr><td><code>strncpy_safe(d, "x", 0)</code></td><td>writes <code>dest[0]</code> anyway: the comment says <code>n</code> must be &gt; 0</td></tr>
+</tbody>
+</table>
+
+<h3>memset, memcpy</h3>
+<p><a data-ref="src/string.c#memset"></a> stores <code>(uint8_t)value</code> into <code>n</code> bytes; only the low byte of <code>value</code> is used, as in standard C. <a data-ref="src/string.c#memcpy"></a> copies <code>n</code> bytes from the lowest address up. Both return <code>dest</code>, as the standard versions do, so the compiler can rely on that return value.</p>
+<p><code>memcpy</code> is undefined for overlapping buffers in standard C, and this one shows why: copying forward onto a destination that starts inside the source overwrites bytes before they are read. There is no <code>memmove</code> (and no <code>memcmp</code>); if GCC ever emitted a call to either, the link would fail and point straight at it.</p>
+
+<h3>atoi</h3>
+<pre data-src="src/string.c#atoi"></pre>
+<p><a data-ref="src/string.c#atoi"></a> accepts an optional leading <code>-</code>, then decimal digits, and stops at the first character that is not a digit. It never reports an error. All shell arguments go through it (<code>kill</code>, <code>prio</code>, <code>send</code>, <code>quantum</code>, <code>run … prio</code>), so its edge cases are what a user sees:</p>
+<table>
+<thead><tr><th>Input</th><th>Result</th><th>Effect in the shell</th></tr></thead>
+<tbody>
+<tr><td><code>"42"</code></td><td>42</td><td></td></tr>
+<tr><td><code>"-7"</code></td><td>-7</td><td><code>send 2 -7</code> sends -7</td></tr>
+<tr><td><code>"12abc"</code></td><td>12</td><td>trailing junk is ignored</td></tr>
+<tr><td><code>"abc"</code>, <code>""</code>, <code>"-"</code></td><td>0</td><td><code>kill abc</code> tries pid 0 and prints "cannot kill pid 0"</td></tr>
+<tr><td><code>"+5"</code>, <code>" 5"</code></td><td>0</td><td>no plus sign and no leading spaces (the shell's tokenizer already strips spaces)</td></tr>
+<tr><td><code>"--5"</code></td><td>0</td><td>only one minus sign is taken</td></tr>
+<tr><td><code>"99999999999"</code></td><td>undefined</td><td><code>int</code> overflow is undefined behavior in C; in practice the value wraps</td></tr>
+</tbody>
+</table>
+<p>Range checks are the caller's job: <code>cmd_run</code> rejects priorities outside 1 to 31, and <code>quantum</code> casts to <code>uint32_t</code>, so <code>quantum -5</code> becomes a huge number that <a data-ref="src/scheduler.c#sched_set_quantum"></a> rejects.</p>
+
+<h2>types.h</h2>
+<pre data-src="src/types.h"></pre>
+<p>With <code>-nostdinc</code> there is no <code>&lt;stdint.h&gt;</code> or <code>&lt;stddef.h&gt;</code>, so the kernel defines the fixed-width names itself. They are correct for the target, 32-bit x86 with GCC: <code>int</code> is 4 bytes, <code>short</code> 2, <code>char</code> 1, and pointers are 4 bytes, so <a data-ref="src/types.h#size_t"></a> and <a data-ref="src/types.h#uintptr_t"></a> as <code>uint32_t</code> can hold any address. That is why the code can cast pointers to <code>uint32_t</code> freely (<code>(uint32_t)proc_bootstrap</code> in <code>process_create</code>, <code>(uint32_t)a % HEAP_ALIGN</code> in the self-test); on a 64-bit target those casts would lose bits.</p>
+<p><a data-ref="src/types.h#int8_t"></a> is spelled <code>signed char</code>, not plain <code>char</code>: whether plain <code>char</code> is signed is implementation-defined (signed on x86 GCC, unsigned on ARM), so <code>signed char</code> is the only portable way to get a signed 8-bit type. Nothing in the kernel uses <code>int8_t</code> today.</p>
+<p><a data-ref="src/types.h#NULL"></a> is <code>((void*)0)</code>, as in C's own headers.</p>
+
+<h3>OK and SYSERR</h3>
+<p>Every kernel call that can fail returns an <code>int</code>: <a data-ref="src/types.h#OK"></a> (0) on success, <a data-ref="src/types.h#SYSERR"></a> (-1) on failure. The convention comes from XINU, the teaching OS kacchiOS is modeled on. Calls that return a value use the same -1 for failure where -1 cannot be a valid result: <a data-ref="src/process.c#process_create"></a> returns a pid or <code>SYSERR</code>, <a data-ref="src/process.c#process_get_priority"></a> a priority or <code>SYSERR</code>. Functions that return pointers use <code>NULL</code> instead (<a data-ref="src/memory.c#kmalloc"></a>, <a data-ref="src/memory.c#stack_alloc"></a>). Callers compare against the name, never against a literal: <code>if (pid == SYSERR)</code>.</p>
+
+<h2>io.h: port I/O</h2>
+<pre data-src="src/io.h"></pre>
+<p>x86 has a second address space next to memory: 65,536 <b>I/O ports</b>, reached only through the <code>in</code> and <code>out</code> instructions. The serial port (COM1 at <code>0x3F8</code>), the interrupt controllers (<code>0x20</code>, <code>0xA0</code>) and the timer (<code>0x40</code>, <code>0x43</code>) are all programmed this way. C has no syntax for these instructions, so <code>io.h</code> wraps them in GCC inline assembly. The functions are <code>static inline</code> in a header, so every call becomes the single instruction at the call site.</p>
+
+<h3>The constraints</h3>
+<pre data-lang="c">
+__asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+//                 template      outputs  inputs
+</pre>
+<dl class="defs">
+  <dt><code>"a"(val)</code></dt>
+  <dd>Put <code>val</code> in the A register. The hardware requires it: <code>out</code> can only send from <code>AL</code> (byte), <code>AX</code> (word) or <code>EAX</code>. Because <code>val</code> is a <code>uint8_t</code>, <code>%0</code> becomes <code>%al</code>; in <a data-ref="src/io.h#outw"></a>, a <code>uint16_t</code>, it becomes <code>%ax</code>.</dd>
+  <dt><code>"Nd"(port)</code></dt>
+  <dd>Two alternatives, compiler's choice. <code>N</code>: an unsigned 8-bit constant (0 to 255), encoded directly in the instruction (<code>outb %al, $0x80</code>). <code>d</code>: the <code>DX</code> register, the only register <code>out</code> accepts as a port number, needed for ports above 255 such as <code>0x3F8</code> (<code>outb %al, %dx</code>). These are exactly the two forms the instruction has.</dd>
+  <dt><code>"=a"(ret)</code> in <a data-ref="src/io.h#inb"></a></dt>
+  <dd>An output: after the instruction, <code>AL</code> holds the result, and the compiler copies it into <code>ret</code>. <code>in</code> can only read into the A register.</dd>
+  <dt><code>volatile</code></dt>
+  <dd>The statement has effects the compiler cannot see. Without <code>volatile</code>, GCC could delete an <code>inb</code> whose result looks unused or merge two identical reads of a status register.</dd>
+</dl>
+<p>AT&amp;T syntax puts the source first, so <code>outb %0, %1</code> is "send %0 to port %1", and <code>inb %1, %0</code> is "read port %1 into %0". There is no <code>"memory"</code> clobber: GCC may move ordinary memory accesses across these statements. For device registers reached only through ports that is harmless; <a data-ref="src/interrupt.h#irq_save"></a> is where the kernel does need, and has, a memory clobber.</p>
+
+<h3>io_wait</h3>
+<p><a data-ref="src/io.h#io_wait"></a> writes 0 to port <code>0x80</code>, which on a PC is the POST diagnostic port: nothing in normal operation listens to it, but the write still takes one I/O bus cycle, roughly a microsecond on real hardware. <a data-ref="src/interrupt.c#pic_remap"></a> calls it between the initialization words it sends to the 8259 PICs, because old PICs need time between commands. In QEMU it costs nothing and changes nothing; it is there for correctness on real hardware.</p>
+
+<h3>Who uses them</h3>
+<ul>
+  <li><a data-ref="src/serial.c"></a>: <code>outb</code>/<code>inb</code> for COM1 setup, sending, the line status register and receiving.</li>
+  <li><a data-ref="src/interrupt.c"></a>: <code>outb</code> and <code>io_wait</code> to remap and mask the PICs, send end-of-interrupt, and program the PIT to 100 Hz.</li>
+  <li><a data-ref="src/shell.c"></a>: <code>outw(0x604, 0x2000)</code> in <code>shutdown</code>, QEMU's ACPI power-off port. QEMU stops a moment later; on a machine without that port the write does nothing, and the shell halts the CPU with interrupts off (<code>cli; hlt</code>).</li>
+</ul>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="serial.html">serial console</a> and <a href="interrupts.html">interrupts</a>: the main users of port I/O.</li>
+  <li><a href="building.html">Build, run, debug</a>: the compiler flags in context.</li>
+  <li><a href="kernel-shell.html">kmain and shell</a>: <code>strcmp</code> and <code>atoi</code> at work.</li>
+  <li><a href="memory.html">heap allocator</a>: why the kernel still needs <code>kmalloc</code> without a C library.</li>
+  <li><a href="glossary.html">glossary</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Viva questions — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Viva questions</h1>
+<p class="tagline">Forty-five questions an examiner is likely to ask about kacchiOS, each with a short answer grounded in the code.</p>
+<p class="hatnote">Viva marks are individual. Try to answer each question before you open it. For where each requirement lives, see <a href="checklist.html">Checklist mapping</a>; for a live demo order, see <a href="shell-commands.html">Shell commands</a>.</p>
+
+<p class="lead">The questions run from general concepts to this kernel's specific choices, then to limitations. Each answer points at the code that backs it, so you can open the function and explain it line by line if asked. Numbers in the answers (tick counts, switch counts) come from real runs in QEMU.</p>
+
+<h2 id="processes">Processes and the PCB</h2>
+
+<details><summary><b>1. What is the difference between a program and a process?</b></summary>
+<p>A program is code: here, a C function such as <a data-ref="src/shell.c#demo_counter"></a>. A process is that code being executed, with its own stack, saved registers, state and priority. In kacchiOS the same function can run as several processes at once: <code>run hog</code> twice gives two processes (pids 2 and 3) running <a data-ref="src/shell.c#demo_hog"></a>, each with its own stack and its own <code>cpu_ticks</code>.</p>
+</details>
+
+<details><summary><b>2. What is a PCB and what does yours contain?</b></summary>
+<p>A process control block is the kernel's record of one process. <a data-ref="src/process.h#pcb_t"></a> holds: pid, state, name; the saved stack pointer <code>sp</code>, <code>stack_base</code> and <code>stack_size</code>; the entry function and its argument; <code>base_prio</code> and effective <code>prio</code>; <code>wait_ticks</code> (for aging), <code>sleep_ticks</code>, <code>cpu_ticks</code>; and an 8-entry message queue with <code>msg_head</code> and <code>msg_count</code>. All 16 PCBs live in the static array <a data-ref="src/process.c#proctab"></a>, and the pid is the index.</p>
+</details>
+
+<details><summary><b>3. Where are a process's registers saved? Why does the PCB hold only the stack pointer?</b></summary>
+<p>On the process's own stack. When a process is interrupted, the IRQ stub's <code>pusha</code> saves the general registers there, and <a data-ref="src/ctxsw.S#ctxsw"></a> then pushes EBP, EBX, ESI, EDI and EFLAGS on top. Everything needed to resume is therefore on the stack, so the PCB only needs <code>sp</code> to find it. This is the XINU design the project is based on.</p>
+</details>
+
+<details><summary><b>4. Which states can a process be in, and which transitions are legal?</b></summary>
+<p><a data-ref="src/process.h#pstate_t"></a> defines FREE (unused slot), CURRENT, READY, BLOCKED, SLEEPING and TERMINATED. The assignment required CURRENT, READY and TERMINATED; BLOCKED and SLEEPING are the bonus states. The <a data-ref="src/process.c#legal"></a> table allows: FREE→READY (create), READY→CURRENT (dispatch), CURRENT→READY (preempt), CURRENT→BLOCKED or SLEEPING (wait), BLOCKED/SLEEPING→READY (wake), CURRENT/READY/BLOCKED/SLEEPING→TERMINATED, and TERMINATED→FREE (reap).</p>
+</details>
+
+<details><summary><b>5. What happens if code tries an illegal transition, for example TERMINATED→READY?</b></summary>
+<p><a data-ref="src/process.c#process_set_state"></a> looks up <code>legal[old][new]</code>. If it is 0, it prints <code>[proc] illegal transition TERMINATED -> READY for pid N</code>, returns <code>SYSERR</code>, and leaves the state unchanged. Every state change in the kernel goes through this function, so a bug cannot silently resurrect a dead process.</p>
+</details>
+
+<details><summary><b>6. Walk through process creation.</b></summary>
+<p><a data-ref="src/process.c#process_create"></a>: validate the priority (1 to 31); disable interrupts; reap terminated processes; find the first FREE slot from pid 1; allocate a stack with <a data-ref="src/memory.c#stack_alloc"></a>; clear the PCB and fill in name, entry, arg, priorities and stack; write the canary <code>0xDEADBEEF</code> at the lowest stack address; build the initial frame at the top; set READY; call <a data-ref="src/scheduler.c#sched_check_preempt"></a>; restore interrupts; return the pid. It returns <code>SYSERR</code> if there is no free slot or no stack memory.</p>
+</details>
+
+<details><summary><b>7. How does a brand-new process start running the first time?</b></summary>
+<p>It has never called <a data-ref="src/ctxsw.S#ctxsw"></a>, so <a data-ref="src/process.c#process_create"></a> fakes the frame <code>ctxsw</code> would have left: from the top down, a fake return address 0, the address of <a data-ref="src/process.c#proc_bootstrap"></a>, four zeros for EBP, EBX, ESI, EDI, and EFLAGS <code>0x002</code>. When the scheduler first switches to it, <code>ctxsw</code> pops those values and its <code>ret</code> jumps into <code>proc_bootstrap</code>. That function enables interrupts (the frame had IF=0), calls <code>entry(arg)</code>, and calls <a data-ref="src/process.c#process_exit"></a> if the entry function returns.</p>
+</details>
+
+<details><summary><b>8. What happens when a process's function simply returns?</b></summary>
+<p>It returns into <a data-ref="src/process.c#proc_bootstrap"></a>, which calls <a data-ref="src/process.c#process_exit"></a>. That sets the state to TERMINATED and calls <a data-ref="src/scheduler.c#resched"></a>, which switches away for good. The demos all end this way, for example <code>[counter 2] 5</code> followed by the counter disappearing from <code>ps</code>.</p>
+</details>
+
+<details><summary><b>9. Why is cleanup (reaping) separate from termination?</b></summary>
+<p>A terminating process is still executing on its own stack when it calls <a data-ref="src/process.c#process_exit"></a>; freeing that stack then would pull the floor out from under the running code. So termination only sets TERMINATED, and <a data-ref="src/process.c#process_reap"></a> later calls <a data-ref="src/memory.c#kfree_all"></a> and <a data-ref="src/memory.c#stack_free"></a> and sets the slot FREE. The reaper runs in the null process's loop in <a data-ref="src/kernel.c#kmain"></a> and at the start of every <code>process_create</code>. While CPU-bound processes keep the null process off the CPU, <code>ps</code> can show a killed process as TERMINATED for a while.</p>
+</details>
+
+<details><summary><b>10. How does kill work for a process that is not running?</b></summary>
+<p><a data-ref="src/process.c#process_kill"></a> rejects pid 0, out-of-range pids, and FREE or TERMINATED processes. If the target is the caller, it calls <a data-ref="src/process.c#process_exit"></a>. Otherwise the target is READY, BLOCKED or SLEEPING, so it is not on the CPU; setting it TERMINATED is enough, because the scheduler only picks READY processes. Its memory is freed by the reaper. The shell refuses to kill itself before calling it (<a data-ref="src/shell.c#execute"></a>).</p>
+</details>
+
+<details><summary><b>11. What is the null process and why is it needed?</b></summary>
+<p>Pid 0 is the boot code itself: <a data-ref="src/process.c#process_init"></a> turns the running <a data-ref="src/kernel.c#kmain"></a> into a process with priority 0 on the 16 KB boot stack. After starting the shell it loops forever calling <a data-ref="src/process.c#process_reap"></a> and <code>hlt</code>. It guarantees there is always something READY, so <a data-ref="src/scheduler.c#resched"></a> always finds a process; <code>hlt</code> stops the CPU until the next interrupt instead of spinning. It never ages, cannot be killed, and its priority cannot be changed.</p>
+</details>
+
+<details><summary><b>12. What happens if every process blocks?</b></summary>
+<p>The null process runs, because it is never BLOCKED or SLEEPING. It halts the CPU until an interrupt (a timer tick or a key) makes something READY. The "no runnable process - halting" branch in <a data-ref="src/scheduler.c#resched"></a> is a safety net that cannot be reached while the null process exists.</p>
+</details>
+
+<details><summary><b>13. What is the stack canary?</b></summary>
+<p><a data-ref="src/process.c#process_create"></a> writes <a data-ref="src/process.h#STACK_CANARY"></a> (<code>0xDEADBEEF</code>) at the lowest address of each stack. Stacks grow down, so an overflow reaches that word first. <a data-ref="src/process.c#process_stack_ok"></a> checks it and <code>ps</code> prints <code>SMASHED</code> if it changed. It only detects an overflow after it happened; nothing prevents it, because there is no paging and no guard page.</p>
+</details>
+
+<h2 id="scheduling">Scheduling</h2>
+
+<details><summary><b>14. State your scheduling policy in one sentence.</b></summary>
+<p>Preemptive priority scheduling: the READY process with the highest effective priority runs, equal priorities share the CPU round robin with a time quantum, and aging raises the priority of waiting processes so none starves (comment at the top of <code>scheduler.c</code>, implemented by <a data-ref="src/scheduler.c#pick_next"></a> and <a data-ref="src/scheduler.c#resched"></a>).</p>
+</details>
+
+<details><summary><b>15. How is round robin implemented without a ready queue?</b></summary>
+<p><a data-ref="src/scheduler.c#pick_next"></a> scans all 16 slots in circular order starting at the pid after the current one, and replaces its best candidate only on a strictly higher priority. Among equals, the first one found after the current pid wins, so equal-priority processes take turns in pid order. The cost is a 16-entry scan per decision, which is fine for <code>NPROC</code> = 16.</p>
+</details>
+
+<details><summary><b>16. Is the scheduler preemptive or cooperative? What is the difference?</b></summary>
+<p>Preemptive. A cooperative scheduler switches only when a process gives up the CPU (by yielding or blocking), so one infinite loop freezes the system. Here the 100 Hz timer interrupt calls <a data-ref="src/scheduler.c#sched_tick"></a>, which calls <a data-ref="src/scheduler.c#resched"></a> when the quantum runs out, so even <a data-ref="src/shell.c#demo_hog"></a>, which never yields, loses the CPU. <a data-ref="src/scheduler.c#yield"></a> exists too, but nothing depends on it.</p>
+</details>
+
+<details><summary><b>17. When exactly does the scheduler run?</b></summary>
+<p><a data-ref="src/scheduler.c#resched"></a> is called: on every tick where the quantum has run out (<a data-ref="src/scheduler.c#sched_tick"></a>); when a process blocks, sleeps or exits; from <a data-ref="src/scheduler.c#yield"></a>; from an exception that kills a process; and through <a data-ref="src/scheduler.c#sched_check_preempt"></a> whenever a process becomes READY with a strictly higher priority than the current one (process creation, <code>send</code>, priority change, a key press, a sleeper waking). Aging alone never calls it: a priority raised by aging counts at the next scheduling decision.</p>
+</details>
+
+<details><summary><b>18. What is the time quantum here and how do you change it?</b></summary>
+<p>5 ticks = 50 ms by default (<a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a>). The shell command <code>quantum N</code> calls <a data-ref="src/scheduler.c#sched_set_quantum"></a>, which accepts 1 to 1000 ticks and trims the remaining slice if needed. <code>quantum_left</code> is a single global, because only the current process is ever using a slice; <a data-ref="src/scheduler.c#resched"></a> refills it on every decision.</p>
+</details>
+
+<details><summary><b>19. What is the trade-off in choosing the quantum size?</b></summary>
+<p>A small quantum gives better response and fairer sharing but more context switches, each of which costs time. A large quantum wastes less time switching but makes equal-priority processes wait longer, and with a very large one round robin approaches first-come first-served. Measured with two CPU-bound hogs sharing 600 ticks of work: with quantum 1 the switch counter rose by 626; with quantum 50 it rose by 78 (aging on in both runs). Both numbers include about two switches per typed key, because the shell wakes for each one; that is most of the 78.</p>
+</details>
+
+<details><summary><b>20. What is starvation and how does aging prevent it?</b></summary>
+<p>Starvation is a ready process never running because higher-priority work always exists. In <a data-ref="src/scheduler.c#sched_tick"></a>, every READY process except pid 0 counts ticks in <code>wait_ticks</code>; every 10 ticks (<a data-ref="src/scheduler.h#AGING_INTERVAL"></a>) its <code>prio</code> rises by 1 (<a data-ref="src/scheduler.h#AGING_STEP"></a>), capped at 30 (<a data-ref="src/scheduler.h#AGING_CAP"></a>). The raised priority does not preempt by itself; it counts at the next scheduling decision. When the process is dispatched, <a data-ref="src/scheduler.c#resched"></a> resets <code>prio</code> to <code>base_prio</code>. In <code>run aging</code>, the priority-2 process reaches 20 after 180 ticks and gets the CPU at the hog's next quantum expiry; a real run printed rounds at ticks 1322, 1507 and 1692, all before the hog finished. With <code>aging off</code> it ran only after the hog finished.</p>
+</details>
+
+<details><summary><b>21. Why is the aging cap 30 and not 31?</b></summary>
+<p>The shell runs at 31 (<a data-ref="src/process.h#PRIO_MAX"></a>). Capping aging at 30 means an aged process can never tie with the shell, so the shell always preempts it and stays responsive to typing.</p>
+</details>
+
+<details><summary><b>22. What is the difference between <code>prio</code> and <code>base_prio</code>?</b></summary>
+<p><code>base_prio</code> is what the process was created with or set to by <a data-ref="src/process.c#process_set_priority"></a>. <code>prio</code> is the effective priority the scheduler compares: base plus any aging bonus. <code>ps</code> prints both (PRIO and BASE columns).</p>
+</details>
+
+<details><summary><b>23. How does sleeping work?</b></summary>
+<p><a data-ref="src/scheduler.c#sleep_ms"></a> converts milliseconds to ticks, rounding up (500 ms becomes 50 ticks), and calls <a data-ref="src/scheduler.c#sleep_ticks"></a>, which stores the count in the PCB, sets SLEEPING and reschedules. <a data-ref="src/scheduler.c#sched_tick"></a> decrements every sleeper's count each tick and sets it READY at zero. A zero-tick sleep is just a yield. The resolution is one tick, 10 ms.</p>
+</details>
+
+<details><summary><b>24. Can a high-priority process run forever and lock out the shell?</b></summary>
+<p>Not one created from the shell with priority up to 30: the shell has 31, and a key press makes it READY and <a data-ref="src/interrupt.c#irq_handler"></a> calls <a data-ref="src/scheduler.c#sched_check_preempt"></a>, which preempts. A process set to 31 with <code>prio</code> ties with the shell; the shell then waits for the end of the current quantum instead of preempting.</p>
+</details>
+
+<h2 id="ctxsw">Context switch and interrupts</h2>
+
+<details><summary><b>25. Explain <code>ctxsw</code> instruction by instruction.</b></summary>
+<p><a data-ref="src/ctxsw.S#ctxsw"></a> is called as <code>ctxsw(&amp;old-&gt;sp, next-&gt;sp)</code>. It pushes EBP, EBX, ESI, EDI and EFLAGS; reads the first argument (now at 24(%esp)) and stores ESP into <code>*old_sp</code>; loads the second argument (28(%esp)) into ESP, which switches stacks; pops EFLAGS, EDI, ESI, EBX, EBP from the new stack; and <code>ret</code> pops the new process's return address. It is 14 instructions.</p>
+</details>
+
+<details><summary><b>26. Why does <code>ctxsw</code> save only EBP, EBX, ESI and EDI, not EAX, ECX and EDX?</b></summary>
+<p>Because it is called like an ordinary C function. The i386 C calling convention lets a function clobber EAX, ECX and EDX, so the compiler that generated <a data-ref="src/scheduler.c#resched"></a> already assumes they are lost across the call. Only the callee-saved registers (EBX, ESI, EDI, EBP) and ESP must survive. The full register set of interrupted user code was already saved by <code>pusha</code> in the IRQ stub (<a data-ref="src/isr.S#IRQ"></a>) before any C code ran.</p>
+</details>
+
+<details><summary><b>27. Why does it save EFLAGS too?</b></summary>
+<p>EFLAGS holds the interrupt flag (IF). Each process resumes with the flags it had when it switched away. It also lets a new process start with IF=0 (<code>0x002</code> in the fake frame), so nothing can interrupt it before <a data-ref="src/process.c#proc_bootstrap"></a> enables interrupts on its own stack.</p>
+</details>
+
+<details><summary><b>28. Trace what happens when the timer fires while a hog is running.</b></summary>
+<p>The CPU looks up vector 32 in the IDT, clears IF and pushes EFLAGS, CS and EIP on the hog's stack. The stub <code>irq0</code> runs <code>pusha</code> and calls <a data-ref="src/interrupt.c#irq_handler"></a>(0). That sends EOI, then calls <a data-ref="src/scheduler.c#sched_tick"></a>: count ticks, wake sleepers, age waiters, decrement the quantum. If the quantum is used up, <a data-ref="src/scheduler.c#resched"></a> picks another process and <a data-ref="src/ctxsw.S#ctxsw"></a> switches stacks. Later, when the hog is chosen again, its <code>ctxsw</code> call returns, the call chain unwinds, <code>popa</code> restores its registers and <code>iret</code> resumes the loop where it was. See <a href="life-of-a-tick.html">Life of a timer tick</a>.</p>
+</details>
+
+<details><summary><b>29. Why does <code>irq_handler</code> send EOI before calling the scheduler?</b></summary>
+<p><a data-ref="src/interrupt.c#irq_handler"></a> may switch to another process, and that process may run for a long time before this one resumes and finishes the handler. Until the PIC receives an end-of-interrupt, it does not deliver another interrupt at that priority or lower, so the timer would go silent and preemption would stop. Acknowledging first keeps interrupts flowing whatever happens next.</p>
+</details>
+
+<details><summary><b>30. Why disable interrupts in the kernel instead of using locks?</b></summary>
+<p>There is one CPU. The only way another piece of code can run in the middle of a kernel function is through an interrupt, which may lead to a context switch. Disabling interrupts with <a data-ref="src/interrupt.h#irq_save"></a> therefore makes a section atomic. <a data-ref="src/interrupt.h#irq_restore"></a> re-enables them only if they were on before, so sections can nest: for example <a data-ref="src/process.c#receive"></a> calls <a data-ref="src/process.c#try_receive"></a>, which saves and restores again.</p>
+</details>
+
+<details><summary><b>31. What happens when a process divides by zero?</b></summary>
+<p>The CPU raises exception 0. The stub <code>isr0</code> pushes a dummy error code and the vector number and jumps to <a data-ref="src/isr.S#isr_common"></a>, which saves registers and calls <a data-ref="src/interrupt.c#exception_handler"></a>. That prints the exception, the process and EIP, marks the process TERMINATED and calls <a data-ref="src/scheduler.c#resched"></a>, which never returns to it. The rest of the system continues: <code>run crash</code> prints <code>[CPU] terminating process 2</code> and the shell prompt comes back. If the null process faults, the system halts.</p>
+</details>
+
+<details><summary><b>32. Why remap the PIC?</b></summary>
+<p>At power-on the master 8259 delivers IRQ0 to IRQ7 on vectors 8 to 15, which are also CPU exceptions (8 is double fault, 13 general protection, 14 page fault). The kernel could not tell a timer tick from a fault. <a data-ref="src/interrupt.c#pic_remap"></a> moves IRQ0 to IRQ7 to vectors 32 to 39 and IRQ8 to IRQ15 to 40 to 47, then masks everything except IRQ0 (timer) and IRQ4 (COM1).</p>
+</details>
+
+<details><summary><b>33. How do you get 100 Hz from the PIT? Show the divisor math.</b></summary>
+<p>The PIT's input clock is 1,193,182 Hz. <a data-ref="src/interrupt.c#pit_init"></a> divides it by the wanted rate: 1193182 / 100 = 11931 (integer division), written low byte then high byte to channel 0 after command <code>0x36</code> (channel 0, low/high byte, mode 3). The real rate is 1193182 / 11931 ≈ 100.007 Hz, so one tick is about 10 ms (<a data-ref="src/interrupt.h#TICK_HZ"></a>).</p>
+</details>
+
+<details><summary><b>34. Why does the kernel install its own GDT?</b></summary>
+<p>The Multiboot specification does not promise a usable GDT after boot; the loader's table may be anywhere. <a data-ref="src/interrupt.c#interrupts_init"></a> sets up a flat model: a null descriptor, a ring-0 code segment (selector 0x08) and a ring-0 data segment (0x10), both base 0 and limit 4 GB. <a data-ref="src/isr.S#gdt_flush"></a> loads it and reloads every segment register, using a far jump for CS. The IDT gates all use selector 0x08.</p>
+</details>
+
+<details><summary><b>35. How does the shell wait for a key without busy-waiting?</b></summary>
+<p><a data-ref="src/serial.c#console_getc"></a> checks the receive buffer; if it is empty it records itself in <code>rx_waiter</code>, sets BLOCKED and reschedules. When a byte arrives, the UART raises IRQ4; <a data-ref="src/serial.c#serial_irq"></a> copies the bytes into the 128-byte ring buffer and makes the waiter READY; <a data-ref="src/interrupt.c#irq_handler"></a> then calls <a data-ref="src/scheduler.c#sched_check_preempt"></a>, and the priority-31 shell takes over at once. While nobody types, the CPU runs other processes or halts.</p>
+</details>
+
+<h2 id="memory">Memory</h2>
+
+<details><summary><b>36. Describe the heap allocator.</b></summary>
+<p>One 1 MB region right after the kernel, divided into blocks. Each block starts with a 24-byte <a data-ref="src/memory.c#block_t"></a> header: a magic number, payload size, next and previous pointers (address order), owner pid and a free flag. <a data-ref="src/memory.c#kmalloc"></a> rounds the size up to 8, finds a block by best fit, splits off the tail if it is big enough, and records the owner. <a data-ref="src/memory.c#kfree"></a> validates the pointer and merges the freed block with free neighbours.</p>
+</details>
+
+<details><summary><b>37. Best fit versus first fit: which did you use and why?</b></summary>
+<p>The heap uses best fit: scan every free block and take the smallest that is big enough, stopping early on an exact fit. First fit takes the first block that fits, which is faster but tends to carve up the big block at the front. Best fit leaves large blocks intact for large requests, at the cost of always scanning the whole list (O(number of blocks)). The demo shows it: after <code>b</code> (200 bytes) is freed, a 150-byte request reuses <code>b</code>'s hole rather than the large free block at the end. The stack allocator uses first fit over slots, where the choice matters less.</p>
+</details>
+
+<details><summary><b>38. What are internal and external fragmentation, and where do they appear here?</b></summary>
+<p>Internal fragmentation is wasted space inside an allocated block. Here: sizes round up to 8 bytes; each block has a 24-byte header; a leftover smaller than <a data-ref="src/memory.c#MIN_SPLIT"></a> (32 bytes) is not split off and stays inside the block; stacks round up to whole 4 KB slots. External fragmentation is free memory split into holes too small to use together. The heap fights it with best fit and coalescing. The stack pool avoids it as long as all stacks have the same size (the default is always 8 KB), because then any freed stack fits the next request exactly.</p>
+</details>
+
+<details><summary><b>39. What is coalescing and how is it implemented?</b></summary>
+<p>Merging adjacent free blocks into one. <a data-ref="src/memory.c#release"></a> marks a block free, merges it with the next block if that is free, then merges the previous block with it if that is free. <a data-ref="src/memory.c#merge_with_next"></a> adds the second block's header and payload to the first and unlinks it. Because blocks are kept in address order, two free blocks are never left side by side. In <code>run mem</code>, freeing <code>a</code> (104 bytes) and then <code>d</code> (152 bytes, followed by the 24-byte free leftover from its split) produces one free block of 104 + 24 + 152 + 24 + 24 = 328 bytes.</p>
+</details>
+
+<details><summary><b>40. Why a separate allocator for stacks instead of <code>kmalloc</code>?</b></summary>
+<p>Stacks are large and of a fixed default size, and live as long as their process. Putting them in a pool of 4 KB slots (<a data-ref="src/memory.c#stack_alloc"></a>) keeps them from fragmenting the heap, keeps every stack base aligned to a slot so <a data-ref="src/memory.c#stack_free"></a> can validate an address with simple arithmetic, and keeps <a data-ref="src/memory.c#kfree_all"></a> (which frees by owner pid) away from stacks, which the reaper frees separately.</p>
+</details>
+
+<details><summary><b>41. How is a process's memory freed when it terminates, even if it never calls <code>kfree</code>?</b></summary>
+<p><a data-ref="src/memory.c#kmalloc"></a> records <code>current-&gt;pid</code> as each block's owner. When <a data-ref="src/process.c#process_reap"></a> handles a TERMINATED process, it calls <a data-ref="src/memory.c#kfree_all"></a> with that pid, which releases every block it owns, and then <a data-ref="src/memory.c#stack_free"></a>. <code>run mem</code> deliberately leaks a 300-byte block; the next <code>mem</code> shows 0 bytes used.</p>
+</details>
+
+<details><summary><b>42. How does <code>kfree</code> detect bad pointers and double frees?</b></summary>
+<p>It steps back 24 bytes to the header and checks, in <a data-ref="src/memory.c#valid_block"></a>, that the header is inside the heap and holds <a data-ref="src/memory.c#BLOCK_MAGIC"></a>. If not, it prints "invalid pointer … ignored". If the block is already free, it prints "double free … ignored". When two blocks merge, the absorbed header's magic is set to 0 so a stale pointer into it is also rejected.</p>
+</details>
+
+<h2 id="build">Boot and build</h2>
+
+<details><summary><b>43. What is Multiboot and how does the kernel use it?</b></summary>
+<p>A standard that lets a boot loader (GRUB, or QEMU's <code>-kernel</code> option) load a kernel. <code>boot.S</code> places a header with the magic <code>0x1BADB002</code>, flags 0 and a checksum that makes the three words sum to zero, in a <code>.multiboot</code> section that <code>link.ld</code> puts first so the loader finds it near the start of the file. The loader puts the kernel at 1 MB and jumps to <a data-ref="src/boot.S#start"></a>, which disables interrupts, sets ESP to a 16 KB stack, zeroes BSS and calls <a data-ref="src/kernel.c#kmain"></a>.</p>
+</details>
+
+<details><summary><b>44. Why compile with <code>-ffreestanding</code> and the other flags?</b></summary>
+<p>There is no operating system or C library underneath. <code>-ffreestanding</code> tells GCC not to assume a hosted environment, <code>-nostdinc</code> keeps the host's headers out, and <code>-fno-builtin</code> stops it from treating names like <code>memset</code> as built-ins. <code>-fno-stack-protector</code> avoids calls to a missing <code>__stack_chk_fail</code>, <code>-fno-pie -fno-pic</code> produce plain absolute code for the fixed 1 MB load address, and <code>-m32</code> targets i386 (<a data-ref="src/Makefile#CFLAGS"></a>). The kernel still defines <a data-ref="src/string.c#memset"></a> and <a data-ref="src/string.c#memcpy"></a>, because GCC may emit calls to them anyway.</p>
+</details>
+
+<h2 id="limits">Limitations and what you would change</h2>
+
+<details><summary><b>45. What are the main limitations, and what would you change next?</b></summary>
+<ul>
+  <li><b>No memory protection.</b> No paging and everything runs in ring 0, so any process can overwrite the kernel or another process. Next step: paging with a page directory per process and user-mode processes.</li>
+  <li><b>Stack overflow is only detected.</b> The canary shows <code>SMASHED</code> after the fact. Guard pages would catch it at once.</li>
+  <li><b>Fixed sizes.</b> 16 processes, 8 messages per queue, 1 MB heap, 64 stack slots.</li>
+  <li><b>O(n) everywhere.</b> <a data-ref="src/scheduler.c#pick_next"></a> scans the whole table and <a data-ref="src/memory.c#kmalloc"></a> scans every block. Fine at this size; per-priority ready queues and segregated free lists would scale.</li>
+  <li><b>Aging acts only at scheduling decisions.</b> An aged process waits for the end of the current quantum, so with a long quantum a starving process can wait up to one extra quantum beyond its aging time.</li>
+  <li><b>IPC is minimal.</b> <code>send</code> never blocks (it fails when the queue is full), there is no receive timeout, and there is no way to wait for a child to finish. <code>send</code> to pid 0 is refused, because the null process never receives.</li>
+  <li><b>Long critical sections.</b> <a data-ref="src/serial.c#kprintf"></a> keeps interrupts off for a whole line so output never interleaves, which delays ticks while it prints.</li>
+  <li><b>No FPU state.</b> <code>ctxsw</code> does not save x87/SSE registers; the kernel does not use floating point.</li>
+</ul>
+</details>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="checklist.html">Checklist mapping</a> and <a href="shell-commands.html">Shell commands</a>.</li>
+  <li><a href="concepts.html">OS concepts from zero</a> and the <a href="glossary.html">glossary</a>.</li>
+  <li><a href="life-of-a-tick.html">Life of a timer tick</a> and <a href="boot-sequence.html">Life of a boot</a>.</li>
+  <li><a href="constraints.html">Constraints</a>: the rules every piece of kernel code follows.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

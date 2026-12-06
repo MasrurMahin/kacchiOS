@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build, run, debug — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Build, run, debug</h1>
+<p class="tagline">How <code>src/Makefile</code> turns eleven source files into <code>kernel.elf</code>, and how QEMU boots it.</p>
+
+<aside class="infobox" data-file="src/Makefile" data-title="Makefile" data-context="Run from src/, or with make -C src">
+  <span data-row="Output"><code>src/kernel.elf</code> (32-bit ELF, Multiboot)</span>
+  <span data-row="Compiler"><code>i686-elf-gcc</code>, else host <code>gcc -m32</code></span>
+  <span data-row="Emulator"><code>qemu-system-i386</code></span>
+  <span data-row="Targets"><code>all</code> <code>run</code> <code>run-vga</code> <code>debug</code> <code>clean</code> <code>test</code></span>
+</aside>
+
+<p class="lead">A kernel cannot be built like a normal program. There is no C library to link against, no operating system to load it, and no <code>main</code>. The <a data-ref="src/Makefile"></a> therefore compiles every file in "freestanding" mode, links the objects at a fixed address with its own <a data-ref="src/link.ld">linker script</a>, and hands the result to QEMU, which loads it the way a Multiboot boot loader would.</p>
+
+<h2>The whole pipeline</h2>
+<figure class="diagram">
+<div class="dia-scroll">
+<svg viewBox="0 0 860 200" role="img" aria-label="Build pipeline: C and assembly sources become objects, the linker joins them into kernel.elf, QEMU loads it">
+  <defs><marker id="bd-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="170" height="64" rx="10"/><text class="title" x="36" y="46">8 × .c (+ *.h)</text><text class="mono" x="36" y="68">$(CC) $(CFLAGS) -c</text>
+  <rect class="box" x="20" y="110" width="170" height="64" rx="10"/><text class="title" x="36" y="136">3 × .S</text><text class="mono" x="36" y="158">$(AS) --32</text>
+  <rect class="box" x="250" y="64" width="150" height="64" rx="10"/><text class="title" x="266" y="90">11 × .o</text><text class="mono" x="266" y="112">$(OBJS)</text>
+  <a href="boot.html"><rect class="box" x="460" y="64" width="170" height="64" rx="10"/><text class="title" x="476" y="90">$(LD) -T link.ld</text><text class="mono" x="476" y="112">at 1 MB, -m elf_i386</text></a>
+  <rect class="box ext" x="690" y="64" width="150" height="64" rx="10"/><text class="title" x="706" y="90">qemu-system-i386</text><text class="mono" x="706" y="112">-kernel kernel.elf</text>
+  <path class="wire" d="M190,52 L248,84" marker-end="url(#bd-ah)"/>
+  <path class="wire" d="M190,142 L248,110" marker-end="url(#bd-ah)"/>
+  <path class="wire" d="M400,96 L458,96" marker-end="url(#bd-ah)"/>
+  <path class="wire" d="M630,96 L688,96" marker-end="url(#bd-ah)"/>
+  <text class="mono" x="636" y="88">kernel.elf</text>
+</svg>
+</div>
+<figcaption>Every C file is compiled on its own, every assembly file assembled on its own, then one linker run places them all at 1 MB. QEMU reads the Multiboot header of the ELF file and jumps to <code>start</code>.</figcaption>
+</figure>
+
+<h2>Toolchain</h2>
+<pre data-src="src/Makefile#L1-L12"></pre>
+<p>The first lines pick the compiler, linker and assembler. <code>$(shell command -v i686-elf-gcc)</code> prints a path when the cross compiler is on <code>PATH</code> and nothing otherwise; <code>ifneq (…,)</code> is true when that output is not empty.</p>
+<dl class="defs">
+  <dt>Cross compiler: <code>i686-elf-gcc</code>, <code>i686-elf-ld</code>, <code>i686-elf-as</code></dt>
+  <dd>A GCC built for the target "32-bit x86, ELF, no operating system". It has no host headers or libraries to leak in, and it produces 32-bit ELF objects by default. On macOS this is the only option: Homebrew's <code>i686-elf-gcc</code> and <code>i686-elf-binutils</code> (see the README).</dd>
+  <dt>Fallback: the host <code>gcc</code>, <code>ld</code>, <code>as</code></dt>
+  <dd>On an x86-64 Linux machine the normal GCC can emit 32-bit code when asked (<code>-m32</code>, <code>--32</code>, <code>-m elf_i386</code>). It needs the 32-bit support files from <code>gcc-multilib</code> (<code>sudo apt-get install gcc-multilib</code>). The <a href="docs-site.html">GitHub Pages workflow</a> builds the kernel this way on Ubuntu.</dd>
+</dl>
+<div class="callout warn"><b>The fallback does not work on macOS</b><p>Without <code>i686-elf-gcc</code>, a Mac falls back to Apple's <code>gcc</code> (really clang) and Apple's <code>ld</code>, which does not understand <code>-m elf_i386</code> or <a data-ref="src/link.ld">link.ld</a>. Install the cross toolchain instead.</p></div>
+
+<h2>Compiler flags</h2>
+<pre data-src="src/Makefile#CFLAGS"></pre>
+<p>Each flag removes an assumption that ordinary user programs make and a kernel cannot.</p>
+<table>
+<thead><tr><th>Flag</th><th>What it does</th><th>Why kacchiOS needs it</th></tr></thead>
+<tbody>
+<tr><td><code>-m32</code></td><td>Generate 32-bit (i386) code.</td><td>The CPU runs in 32-bit protected mode when QEMU's Multiboot loader jumps to <a data-ref="src/boot.S#start"></a>. Required for the host <code>gcc</code> fallback; the i686-elf compiler is 32-bit already, so there it changes nothing.</td></tr>
+<tr><td><code>-ffreestanding</code></td><td>Tell GCC there may be no C library and no normal program start-up: <code>main</code> is not special, and library functions do not necessarily exist.</td><td>The kernel starts at <code>start</code> in <a data-ref="src/boot.S"></a> and calls <a data-ref="src/kernel.c#kmain"></a>. Everything it uses it implements itself, in <a href="lib.html">string.c</a> and <a href="serial.html">serial.c</a>.</td></tr>
+<tr><td><code>-O2</code></td><td>Optimize.</td><td>Faster code, and it shows which variables must be <code>volatile</code>: the optimizer is free to keep a value in a register unless told that an interrupt can change it, as with <code>cpu_ticks</code> in <a data-ref="src/process.h#pcb_t"></a>. The divide-by-zero in <a data-ref="src/shell.c#demo_crash"></a> is written in inline assembly so <code>-O2</code> cannot remove it.</td></tr>
+<tr><td><code>-g</code></td><td>Emit DWARF debug information: line tables, types and variable locations.</td><td>Lets gdb show C source lines and variables under <a href="#debug"><code>make debug</code></a>. It does not change the generated code; QEMU loads only the allocated segments, so the debug sections cost the running kernel nothing.</td></tr>
+<tr><td><code>-Wall -Wextra</code></td><td>Turn on most warnings.</td><td>A clean build prints no compiler warnings, so a new one stands out.</td></tr>
+<tr><td><code>-nostdinc</code></td><td>Do not search the system include directories, not even GCC's own.</td><td>No host header such as <code>&lt;stdio.h&gt;</code> or <code>&lt;stdint.h&gt;</code> can sneak in. The kernel defines its own fixed-width types in <a data-ref="src/types.h"></a>.</td></tr>
+<tr><td><code>-fno-builtin</code></td><td>Do not treat <code>memset</code>, <code>strlen</code>, <code>strcmp</code> and friends as compiler built-ins.</td><td>The names in <a data-ref="src/string.h"></a> are the kernel's own functions; GCC must call them, not substitute its idea of the standard version.</td></tr>
+<tr><td><code>-fno-stack-protector</code></td><td>Do not insert stack-smashing canaries.</td><td>Some distributions (Ubuntu among them) enable the protector by default. It reads its canary from thread-local storage and calls <code>__stack_chk_fail</code> on a mismatch; the kernel has neither. (The "stack canary" column of <code>ps</code> is the kernel's own check, not this feature.)</td></tr>
+<tr><td><code>-fno-pie -fno-pic</code></td><td>Generate code for one fixed address, not position-independent code.</td><td>Many host compilers build position-independent executables by default, which reach globals through a table that a dynamic loader fills in. There is no loader: <a data-ref="src/link.ld"></a> fixes every address at link time, starting at 1 MB.</td></tr>
+<tr><td><code>-I.</code></td><td>Search the current directory for <code>#include "…"</code>.</td><td>All headers live next to the sources in <code>src/</code>.</td></tr>
+</tbody>
+</table>
+
+<h3>Assembler and linker flags</h3>
+<pre data-src="src/Makefile#L16-L17"></pre>
+<ul>
+  <li><a data-ref="src/Makefile#ASFLAGS"></a> <code>--32</code> makes <code>as</code> produce 32-bit objects. The <code>.S</code> files are passed straight to <code>as</code>, not through the C preprocessor, so they cannot use <code>#include</code> or <code>#define</code>; their comments are <code>/* … */</code>, which <code>as</code> accepts.</li>
+  <li><a data-ref="src/Makefile#LDFLAGS"></a> <code>-m elf_i386</code> selects the 32-bit x86 ELF output format. A host <code>ld</code> on x86-64 would otherwise try to produce 64-bit output.</li>
+  <li>The link command adds <code>-T link.ld</code>, which replaces the default linker script: sections start at 1 MB, the Multiboot header comes first, and the symbols <code>__bss_start</code>, <code>__bss_end</code> and <code>__kernel_end</code> are defined. See <a href="boot.html">boot and linking</a>.</li>
+</ul>
+
+<h2>Objects and rules</h2>
+<pre data-src="src/Makefile#OBJS"></pre>
+<p><a data-ref="src/Makefile#OBJS"></a> lists every object. <code>boot.o</code> comes first, but placement in memory is decided by <a data-ref="src/link.ld"></a>, not by this order: <code>*(.multiboot)</code> is placed before every other <code>.text</code> input, so the Multiboot header lands within the first 8 KB of the file, where QEMU looks for it.</p>
+<pre data-src="src/Makefile#L24-L31"></pre>
+<dl class="defs">
+  <dt><a data-ref="src/Makefile#kernel.elf"></a></dt>
+  <dd>Relinks when any object or <code>link.ld</code> changes. <code>$@</code> is the target name.</dd>
+  <dt><code>%.o: %.c *.h</code></dt>
+  <dd>Compiles one C file. The prerequisite <code>*.h</code> is expanded by make to every header in <code>src/</code>, so changing <em>any</em> header recompiles <em>every</em> C file. That is coarse but always correct, and with eight small files it is cheap. <code>$&lt;</code> is the first prerequisite, the <code>.c</code> file.</dd>
+  <dt><a data-ref="src/Makefile#~%.o: %.S">%.o: %.S</a></dt>
+  <dd>Assembles one assembly file. It depends only on the <code>.S</code> file, since the assembly files include no headers.</dd>
+</dl>
+<div class="callout warn"><b>Changing the Makefile does not rebuild anything</b><p>No rule depends on the Makefile itself. After you change <code>CFLAGS</code> (say, to drop <code>-O2</code> while debugging), run <code>make clean</code> first, or the old objects are kept.</p></div>
+
+<h2>Targets</h2>
+<pre data-lang="sh">
+cd src
+make            # same as make all: build kernel.elf
+make run        # boot it; this terminal is the serial console
+make run-vga    # boot it with a QEMU window and the monitor on this terminal
+make debug      # boot it frozen, waiting for gdb on port 1234
+make test       # boot it, type commands, check the output
+make clean      # delete *.o and kernel.elf
+</pre>
+<p>All six are declared <code>.PHONY</code>, so a file named <code>run</code> or <code>test</code> could never make them look up to date.</p>
+
+<h3 id="all">all</h3>
+<p><a data-ref="src/Makefile#all"></a> is the first target, so plain <code>make</code> builds <code>kernel.elf</code> and nothing else. A clean build prints each command and one linker warning, explained <a href="#the-rwx-linker-warning">below</a>.</p>
+
+<h3 id="run">run</h3>
+<pre data-src="src/Makefile#run"></pre>
+<table>
+<thead><tr><th>QEMU option</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>qemu-system-i386</code></td><td>Emulate a 32-bit PC (the default <code>pc</code> machine: i440FX chipset, PIC, PIT, a 16550 UART at COM1).</td></tr>
+<tr><td><code>-kernel kernel.elf</code></td><td>Skip the disk boot: QEMU's built-in Multiboot loader finds the header that <a data-ref="src/boot.S"></a> puts in the <code>.multiboot</code> section, loads the ELF segments at their link addresses (from 1 MB), and jumps to the entry point <code>start</code> in 32-bit protected mode. No GRUB and no disk image are needed.</td></tr>
+<tr><td><code>-m 64M</code></td><td>64 MB of RAM. The kernel uses only its first few megabytes: code at 1 MB, then the 1 MB heap and the 256 KB stack region that <a data-ref="src/memory.c#memory_init"></a> places after <code>__kernel_end</code>.</td></tr>
+<tr><td><code>-serial stdio</code></td><td>Connect the emulated COM1 to this terminal: what the kernel writes to port <code>0x3F8</code> appears here, and keys typed here arrive as received bytes (and as IRQ 4 once <a data-ref="src/serial.c#serial_enable_rx_irq"></a> has run).</td></tr>
+<tr><td><code>-display none</code></td><td>No window. kacchiOS writes only to the serial port, so a VGA window would show nothing useful.</td></tr>
+</tbody>
+</table>
+<p>To quit, type <code>shutdown</code>: <a data-ref="src/shell.c#execute"></a> prints <code>bye</code> and writes <code>0x2000</code> to port <code>0x604</code>, QEMU's ACPI power-off register, and QEMU exits. <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal also kills QEMU, because with <code>-serial stdio</code> QEMU still lets the terminal turn it into a signal.</p>
+
+<h3 id="run-vga">run-vga</h3>
+<pre data-src="src/Makefile#run-vga"></pre>
+<p>Without <code>-display none</code>, QEMU opens a window showing the emulated VGA screen. The kernel never writes to the VGA text buffer, so the window shows only what the firmware left there; all kernel output is still on the serial port. <code>-serial mon:stdio</code> multiplexes the QEMU monitor onto the same terminal: <kbd>Ctrl</kbd>+<kbd>A</kbd> then <kbd>C</kbd> switches between the serial console and the monitor (<code>info registers</code>, <code>info mem</code>, <code>quit</code>), and <kbd>Ctrl</kbd>+<kbd>A</kbd> then <kbd>X</kbd> quits. In this mode <kbd>Ctrl</kbd>+<kbd>C</kbd> is passed to the guest instead of killing QEMU, and the shell ignores it.</p>
+
+<h3 id="debug">debug</h3>
+<pre data-src="src/Makefile#debug"></pre>
+<p><code>-s</code> opens a gdb server on TCP port 1234, and <code>-S</code> freezes the CPU before the first instruction, so you can set breakpoints before anything runs. make first prints the gdb command to use, then runs QEMU in the foreground: the terminal stays the serial console, so once gdb lets the CPU run you can type at the shell as with <code>make run</code>. In another terminal, in <code>src/</code>:</p>
+<pre data-lang="sh">
+gdb -ex 'target remote localhost:1234' -ex 'symbol-file kernel.elf'
+(gdb) break kmain
+(gdb) continue
+(gdb) info registers
+(gdb) x/8i $eip          # disassemble at the current instruction
+</pre>
+<p>Use a gdb that understands 32-bit x86: the distribution's <code>gdb</code> on Linux; on macOS a cross gdb, since none is installed with the compiler. Quit with <code>shutdown</code> at the kacchiOS prompt or <kbd>Ctrl</kbd>+<kbd>C</kbd> in the QEMU terminal; gdb then reports that the remote side closed the connection.</p>
+<div class="callout warn"><b>Two things that surprise people</b>
+<p><b>Optimized code.</b> <code>-g</code> gives gdb line tables and variables, but the code is still compiled with <code>-O2</code>: stepping jumps around, small functions are inlined, and some variables show as "optimized out". For a straighter view, remove <code>-O2</code> from <code>CFLAGS</code> while debugging, then <code>make clean debug</code>.</p>
+<p><b>Timer interrupts keep coming.</b> While you single-step, the 100 Hz timer keeps firing whenever the CPU runs, so a <code>continue</code> can land you in <a data-ref="src/isr.S"></a> and <a data-ref="src/scheduler.c#sched_tick"></a> rather than at the next line you expected.</p>
+</div>
+
+<h3 id="clean">clean</h3>
+<p><a data-ref="src/Makefile#clean"></a> deletes <code>*.o</code> and <code>kernel.elf</code>. Both are listed in <code>.gitignore</code>, so they never reach the repository.</p>
+
+<h3 id="test">test</h3>
+<p><a data-ref="src/Makefile#test"></a> builds the kernel if needed and runs <a data-ref="tests/qemu_test.py"></a>, which boots it in QEMU, types sixteen commands and checks the output. The make target exits with the script's status. See <a href="testing.html">Testing</a>.</p>
+
+<h2 id="the-rwx-linker-warning">The RWX linker warning</h2>
+<pre data-lang="sh">
+i686-elf-ld: warning: kernel.elf has a LOAD segment with RWX permissions
+</pre>
+<p>Recent GNU <code>ld</code> versions warn when one loadable segment is readable, writable and executable at the same time, because in a normal program that makes code injection easier. <a data-ref="src/link.ld"></a> has no <code>PHDRS</code> command and places <code>.text</code>, <code>.data</code> and <code>.bss</code> back to back from 1 MB, so the linker puts them in one segment that needs all three permissions.</p>
+<div class="callout why"><b>Why it is harmless here</b><p>Segment permissions are enforced only through page tables, and kacchiOS never turns paging on: every address is a physical address and every byte is readable, writable and executable no matter what the ELF headers say. QEMU's loader just copies the segment to 1 MB. Separating the segments would matter only once the kernel enabled paging and wanted read-only code.</p></div>
+
+<h2>Common problems</h2>
+<dl class="defs">
+  <dt>What you type right after starting QEMU is lost</dt>
+  <dd><a data-ref="src/serial.c#serial_init"></a> writes <code>0xC7</code> to the FIFO control register, which clears the receive FIFO, so bytes that arrived before it are dropped. Until the shell process runs, nothing reads input either. Wait for the <code>kacchiOS&gt; </code> prompt before typing; <a href="testing.html">the test script</a> does exactly that.</dd>
+  <dt>Missing or wrong toolchain</dt>
+  <dd>Because of the <code>command -v</code> check, a missing cross compiler never produces "i686-elf-gcc: not found"; make silently uses the host <code>gcc</code>, <code>as</code> and <code>ld</code> instead. On macOS that fails at the link step, because Apple's <code>ld</code> rejects <code>-m elf_i386</code> and <code>link.ld</code>. On Linux, install <code>gcc-multilib</code> as the README and the CI workflow do. Then run <code>make clean all</code>, so no object built by the wrong compiler is kept.</dd>
+  <dt><code>qemu-system-i386: command not found</code></dt>
+  <dd>Install QEMU: <code>sudo apt-get install qemu-system-x86</code> on Debian or Ubuntu, <code>brew install qemu</code> on macOS. The <code>run</code>, <code>run-vga</code>, <code>debug</code> and <code>test</code> targets all need it.</dd>
+  <dt>The banner prints over and over</dt>
+  <dd>The machine is resetting: a triple fault (an exception while handling an exception, for example with a broken IDT) makes the CPU reset, and QEMU reboots. <code>make run</code> does not pass <code>-no-reboot</code>, so it loops. Add <code>-no-reboot</code> to the command (as <a data-ref="tests/qemu_test.py#main"></a> does) to make QEMU exit instead, and use <code>make debug</code> to find the fault.</dd>
+  <dt>A header change seems to rebuild everything</dt>
+  <dd>It does; that is the <code>%.o: %.c *.h</code> rule working as designed.</dd>
+</dl>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="testing.html">Testing</a>: the self-test and the QEMU end-to-end test.</li>
+  <li><a href="boot.html">boot and linking</a>: what <code>link.ld</code> and <code>boot.S</code> do with the objects.</li>
+  <li><a href="boot-sequence.html">Life of a boot</a>: what happens after QEMU jumps to <code>start</code>.</li>
+  <li><a href="constraints.html">Constraints and why</a>: freestanding C, no paging, one CPU.</li>
+  <li><a href="docs-site.html">This documentation</a>: the CI workflow that builds the kernel on Ubuntu.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

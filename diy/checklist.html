@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checklist mapping — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Checklist mapping</h1>
+<p class="tagline">Each of the 15 items on the CSE 3202 lab project checklist: the code that implements it, how to show it in the shell, and the test that checks it.</p>
+<p class="hatnote">For likely examiner questions see <a href="viva.html">Viva questions</a>. For the full shell reference and a ready-made demo order see <a href="shell-commands.html">Shell commands</a>.</p>
+
+<p class="lead">The assignment asks for three components (memory manager, process manager, scheduler) and grades them against a checklist in three weight bands: <b>Must include</b> (7 items × 10 = 70%), <b>Good to have</b> (4 × 5 = 20%) and <b>Bonus</b> (4 × 2.5 = 10%). Every item is implemented. Each section below names the functions, explains how they work in a few sentences, shows real output from QEMU, and names the line of <a data-ref="tests/qemu_test.py#EXPECT"></a> that checks it. All transcripts on this page were captured by booting <code>src/kernel.elf</code> in QEMU and typing the commands, the way <a data-ref="tests/qemu_test.py#main"></a> does.</p>
+
+<h2 id="summary">Summary</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>#</th><th>Band</th><th>Component</th><th>Item</th><th>Status</th><th>Main code</th><th>Shell demo</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Must</td><td>Memory</td><td><a href="#stack-heap-alloc">Stack, heap allocation</a></td><td>Done</td><td><a data-ref="src/memory.c#kmalloc"></a>, <a data-ref="src/memory.c#stack_alloc"></a></td><td><code>run mem</code>, <code>mem</code></td></tr>
+<tr><td>2</td><td>Must</td><td>Process</td><td><a href="#process-table">Process table</a></td><td>Done</td><td><a data-ref="src/process.c#proctab"></a>, <a data-ref="src/process.h#pcb_t"></a></td><td><code>ps</code></td></tr>
+<tr><td>3</td><td>Must</td><td>Process</td><td><a href="#process-creation">Process creation</a></td><td>Done</td><td><a data-ref="src/process.c#process_create"></a></td><td><code>run counter</code></td></tr>
+<tr><td>4</td><td>Must</td><td>Process</td><td><a href="#state-transition">State transition</a></td><td>Done</td><td><a data-ref="src/process.c#process_set_state"></a>, <a data-ref="src/process.c#legal"></a></td><td><code>run counter</code>, <code>ps</code></td></tr>
+<tr><td>5</td><td>Must</td><td>Process</td><td><a href="#process-termination">Process termination</a></td><td>Done</td><td><a data-ref="src/process.c#process_exit"></a>, <a data-ref="src/process.c#process_kill"></a>, <a data-ref="src/process.c#process_reap"></a></td><td><code>kill</code>, <code>run crash</code></td></tr>
+<tr><td>6</td><td>Must</td><td>Scheduler</td><td><a href="#policy">Clear policy to schedule</a></td><td>Done</td><td><a data-ref="src/scheduler.c#pick_next"></a>, <a data-ref="src/scheduler.c#resched"></a></td><td><code>run hog</code> twice</td></tr>
+<tr><td>7</td><td>Must</td><td>Scheduler</td><td><a href="#context-switch">Context switch</a></td><td>Done</td><td><a data-ref="src/ctxsw.S#ctxsw"></a></td><td><code>run ipc</code>, <code>stats</code></td></tr>
+<tr><td>8</td><td>Good</td><td>Memory</td><td><a href="#stack-dealloc">Stack deallocation</a></td><td>Done</td><td><a data-ref="src/memory.c#stack_free"></a></td><td><code>kill</code>, <code>mem</code></td></tr>
+<tr><td>9</td><td>Good</td><td>Memory</td><td><a href="#heap-dealloc">Heap deallocation</a></td><td>Done</td><td><a data-ref="src/memory.c#kfree"></a>, <a data-ref="src/memory.c#kfree_all"></a></td><td><code>run mem</code>, <code>mem</code></td></tr>
+<tr><td>10</td><td>Good</td><td>Process</td><td><a href="#utilities">Utility functions</a></td><td>Done</td><td><a data-ref="src/process.c#getpid"></a>, <a data-ref="src/process.c#process_get"></a> and 8 more</td><td><code>ps</code>, <code>stats</code></td></tr>
+<tr><td>11</td><td>Good</td><td>Scheduler</td><td><a href="#quantum">Configurable time quantum</a></td><td>Done</td><td><a data-ref="src/scheduler.c#sched_set_quantum"></a></td><td><code>quantum 1</code>, <code>stats</code></td></tr>
+<tr><td>12</td><td>Bonus</td><td>Memory</td><td><a href="#optimized-alloc">Optimized memory allocation</a></td><td>Done</td><td><a data-ref="src/memory.c#kmalloc"></a> (best fit), <a data-ref="src/memory.c#release"></a> (coalescing)</td><td><code>run mem</code></td></tr>
+<tr><td>13</td><td>Bonus</td><td>Process</td><td><a href="#more-states">Add more states</a></td><td>Done</td><td><a data-ref="src/process.h#pstate_t.PR_BLOCKED"></a>, <a data-ref="src/process.h#pstate_t.PR_SLEEPING"></a></td><td><code>run listener</code>, <code>ps</code></td></tr>
+<tr><td>14</td><td>Bonus</td><td>Process</td><td><a href="#ipc">Inter-process communication</a></td><td>Done</td><td><a data-ref="src/process.c#send"></a>, <a data-ref="src/process.c#receive"></a>, <a data-ref="src/process.c#try_receive"></a></td><td><code>run ipc</code>, <code>send</code></td></tr>
+<tr><td>15</td><td>Bonus</td><td>Scheduler</td><td><a href="#aging">Implement aging</a></td><td>Done</td><td><a data-ref="src/scheduler.c#sched_tick"></a></td><td><code>run aging</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The assignment also asks that the memory manager "free the allocated memory when a process terminates". That is <a data-ref="src/process.c#process_reap"></a>, which calls <a data-ref="src/memory.c#kfree_all"></a> and <a data-ref="src/memory.c#stack_free"></a> for every <code>TERMINATED</code> process (items 8 and 9).</p>
+
+<h2 id="must">Must include (70%)</h2>
+
+<h3 id="stack-heap-alloc">1. Stack, heap allocation</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/memory.c#memory_init"></a>, <a data-ref="src/memory.c#kmalloc"></a>, <a data-ref="src/memory.c#stack_alloc"></a>, called for stacks by <a data-ref="src/process.c#process_create"></a>.</p>
+<p><a data-ref="src/memory.c#memory_init"></a> places a 1 MB heap (<a data-ref="src/memory.h#HEAP_SIZE"></a>) right after the kernel image, rounded up to 4 KB, and a stack region of 64 slots of 4 KB right after the heap. <a data-ref="src/memory.c#kmalloc"></a> rounds the request up to 8 bytes, picks a free block, splits off the unused tail, and stamps the block with the calling process's pid as owner. <a data-ref="src/memory.c#stack_alloc"></a> rounds a stack size up to whole slots and takes the first run of free consecutive slots; every new process gets one, 8 KB (two slots) by default (<a data-ref="src/process.h#DEFAULT_STACK_SIZE"></a>).</p>
+<p><b>Demo:</b> <code>run mem</code> starts <a data-ref="src/shell.c#demo_mem"></a>, which allocates three blocks. While it runs, 4 of 64 stack slots are in use (2 for the shell, 2 for the demo):</p>
+<pre data-lang="sh">kacchiOS> run mem
+created 'memdemo' pid 2 priority 10
+kacchiOS> [mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+...
+Heap  : 304 bytes used in 1 blocks, 1048200 bytes free in 2 blocks (largest 1047872)
+Stacks: 4 / 64 slots used (4 KB each)</pre>
+<p>The three addresses are 128 and 224 bytes apart: 104 bytes of payload (100 rounded up to 8) plus a 24-byte header, then 200 + 24.</p>
+<p><b>Test:</b> <code>"[mem] selftest passed (0 failures)"</code>, printed by <a data-ref="src/memory.c#mem_selftest"></a> at boot, which allocates from both allocators; and <code>"best fit reused b's hole"</code> from <code>run mem</code>.</p>
+
+<h3 id="process-table">2. Process table</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#proctab"></a> (an array of <a data-ref="src/process.h#NPROC"></a> = 16 entries), <a data-ref="src/process.h#pcb_t"></a>, <a data-ref="src/process.c#process_init"></a>, <a data-ref="src/process.c#process_print_table"></a>.</p>
+<p>Each <a data-ref="src/process.h#pcb_t"></a> holds the pid, state, name, saved stack pointer, stack base and size, entry function and argument, base and effective priority, aging and sleep counters, CPU ticks used, and an 8-entry message queue. The pid is the index in the table, so lookup is <code>proctab[pid]</code>. <a data-ref="src/process.c#process_init"></a> marks every slot <code>FREE</code> and turns the running boot code into pid 0, the null process.</p>
+<p><b>Demo:</b></p>
+<pre data-lang="sh">kacchiOS> ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     7           ok      0
+1    shell           CURRENT     31    31    1           ok      0</pre>
+<p><b>Test:</b> <code>"1    shell           CURRENT"</code> (the first <code>ps</code> step).</p>
+
+<h3 id="process-creation">3. Process creation</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#process_create"></a>, <a data-ref="src/process.c#proc_bootstrap"></a>.</p>
+<p><a data-ref="src/process.c#process_create"></a> checks the priority (1 to 31), reaps finished processes, finds the first <code>FREE</code> slot from pid 1, and allocates a stack. It writes the canary at the bottom of the stack and builds, at the top, the exact frame <a data-ref="src/ctxsw.S#ctxsw"></a> pops: EFLAGS <code>0x002</code>, four zero registers, and <a data-ref="src/process.c#proc_bootstrap"></a> as the return address. The new process becomes <code>READY</code>, and <a data-ref="src/scheduler.c#sched_check_preempt"></a> runs it at once if it outranks the caller. It returns the pid, or <code>SYSERR</code> when the table or the stack region is full.</p>
+<p><b>Demo:</b></p>
+<pre data-lang="sh">kacchiOS> run counter
+created 'counter' pid 2 priority 10
+kacchiOS> [counter 2] 1</pre>
+<p><b>Test:</b> <code>"[counter 2] 5"</code>: the created process runs to the end.</p>
+
+<h3 id="state-transition">4. State transition</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#process_set_state"></a>, <a data-ref="src/process.c#legal"></a>, <a data-ref="src/process.h#pstate_t"></a>.</p>
+<p>Every state change in the kernel goes through <a data-ref="src/process.c#process_set_state"></a>. It looks up <code>legal[from][to]</code> and, if the edge is not allowed, prints <code>[proc] illegal transition …</code> and returns <code>SYSERR</code> without changing anything. The allowed edges are FREE→READY, READY↔CURRENT, CURRENT→BLOCKED/SLEEPING, BLOCKED/SLEEPING→READY, any live state→TERMINATED, and TERMINATED→FREE. The scheduler makes the READY↔CURRENT moves in <a data-ref="src/scheduler.c#resched"></a>.</p>
+<p><b>Demo:</b> a counter prints, then sleeps 500 ms, so <code>ps</code> catches it <code>SLEEPING</code>; it goes back through READY and CURRENT each time it wakes:</p>
+<pre data-lang="sh">kacchiOS> run counter
+created 'counter' pid 2 priority 10
+kacchiOS> [counter 2] 1
+ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     275         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    counter         SLEEPING    10    10    0           ok      0</pre>
+<p><b>Test:</b> <code>"[counter 2] 5"</code> (five SLEEPING→READY→CURRENT rounds) and <code>"[consumer 2] got 25 from pid 3"</code> (BLOCKED→READY). No test triggers an illegal transition.</p>
+
+<h3 id="process-termination">5. Process termination</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#process_exit"></a>, <a data-ref="src/process.c#process_kill"></a>, <a data-ref="src/interrupt.c#exception_handler"></a>, <a data-ref="src/process.c#process_reap"></a>.</p>
+<p>A process ends in one of three ways: its entry function returns (then <a data-ref="src/process.c#proc_bootstrap"></a> calls <a data-ref="src/process.c#process_exit"></a>), another process kills it with <a data-ref="src/process.c#process_kill"></a>, or it causes a CPU exception and <a data-ref="src/interrupt.c#exception_handler"></a> terminates it. All three only set the state to <code>TERMINATED</code>; the stack and heap blocks are freed later by <a data-ref="src/process.c#process_reap"></a>, which runs in the null process and at the start of every <a data-ref="src/process.c#process_create"></a>. Freeing is deferred because a process cannot free the stack it is still running on.</p>
+<p><b>Demo:</b></p>
+<pre data-lang="sh">kacchiOS> run listener
+created 'listener' pid 2 priority 10
+kacchiOS> kill 2
+killed pid 2
+kacchiOS> run crash
+created 'crash' pid 2 priority 10
+kacchiOS> [crash 2] dividing by zero...
+
+[CPU] exception 0 (Divide by zero) in process 2 'crash' at eip=0x00102922
+[CPU] terminating process 2</pre>
+<p>Both reuse pid 2, which shows the slot was recycled.</p>
+<p><b>Test:</b> <code>"killed pid 2"</code>, <code>"[CPU] exception 0 (Divide by zero) in process 2 'crash'"</code>, <code>"[CPU] terminating process 2"</code>, and a check in <a data-ref="tests/qemu_test.py#main"></a> that <code>"unreachable"</code> never appears.</p>
+
+<h3 id="policy">6. Clear policy to schedule</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/scheduler.c#pick_next"></a>, <a data-ref="src/scheduler.c#resched"></a>, <a data-ref="src/scheduler.c#sched_check_preempt"></a>, <a data-ref="src/scheduler.c#sched_tick"></a>.</p>
+<p>The policy is preemptive priority scheduling with round robin among equals, written at the top of <code>scheduler.c</code>. The <code>READY</code> process with the highest effective priority runs. A process that becomes ready with a strictly higher priority preempts the current one at once. Equal priorities take turns: when the quantum runs out, <a data-ref="src/scheduler.c#pick_next"></a> scans the table starting just after the current pid and only replaces its best candidate on a strictly higher priority, so the next equal-priority process in circular pid order wins. The null process (priority 0) runs only when nothing else is ready.</p>
+<p><b>Demo:</b> two equal-priority hogs share the CPU; their progress lines alternate (excerpt, quantum 1):</p>
+<pre data-lang="sh">kacchiOS> run hog
+created 'hog' pid 2 priority 10
+kacchiOS> [hog 2] started, needs 300 ticks of CPU
+run hog
+created 'hog' pid 3 priority 10
+kacchiOS> [hog 3] started, needs 300 ticks of CPU
+[hog 2] cpu=50 ticks, uptime=249
+[hog 3] cpu=50 ticks, uptime=290
+[hog 2] cpu=100 ticks, uptime=349
+[hog 3] cpu=100 ticks, uptime=390</pre>
+<p>The shell (priority 31) answers at once even while the hogs run, because a key press makes it the highest-priority ready process.</p>
+<p><b>Test:</b> the aging check in <a data-ref="tests/qemu_test.py#main"></a> (item 15) depends on the priority rule; no test checks equal-priority alternation directly.</p>
+
+<h3 id="context-switch">7. Context switch</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/ctxsw.S#ctxsw"></a>, called only from <a data-ref="src/scheduler.c#resched"></a>.</p>
+<p><a data-ref="src/ctxsw.S#ctxsw"></a> pushes EBP, EBX, ESI, EDI and EFLAGS on the old process's stack, stores ESP into the old PCB's <code>sp</code>, loads the new process's <code>sp</code>, pops the same five values and returns. The <code>ret</code> lands wherever the new process last called <code>ctxsw</code>, or in <a data-ref="src/process.c#proc_bootstrap"></a> for a process that has never run. The registers of the interrupted code (EAX, ECX, EDX and the rest) were already saved by <code>pusha</code> in the IRQ stub, on the same stack. <a data-ref="src/scheduler.c#resched"></a> counts each real switch.</p>
+<p><b>Demo:</b> <code>run ipc</code> needs a switch for every message; <code>stats</code> shows the count:</p>
+<pre data-lang="sh">kacchiOS> [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+[producer 3] sent 4 to pid 2
+[consumer 2] got 4 from pid 3
+...
+kacchiOS> stats
+uptime 18.92 s, 1892 ticks, 263 context switches, quantum 2, aging on, 2 processes</pre>
+<p><b>Test:</b> every expected line that comes from a process other than the shell, for example <code>"[consumer 2] got 25 from pid 3"</code>.</p>
+
+<h2 id="good">Good to have (20%)</h2>
+
+<h3 id="stack-dealloc">8. Stack deallocation</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/memory.c#stack_free"></a>, called by <a data-ref="src/process.c#process_reap"></a>.</p>
+<p><a data-ref="src/memory.c#stack_free"></a> checks that the address is inside the stack region and on a slot boundary, and that <a data-ref="src/memory.c#slot_run"></a> marks it as the start of a stack. It then clears all the slots of that stack. A second free of the same address returns <code>SYSERR</code>. The reaper calls it for each <code>TERMINATED</code> process, so the stack is freed only after the process can no longer run on it.</p>
+<p><b>Demo:</b> kill a process while two hogs keep the CPU busy. The null process does not run, so the killed process stays <code>TERMINATED</code> and still holds its slots; once the reaper runs, the count drops back to 2 (the shell):</p>
+<pre data-lang="sh">kacchiOS> ps
+...
+2    hog             TERMINATED  10    10    107         ok      0
+3    hog             READY       10    10    64          ok      0
+4    counter         SLEEPING    10    10    0           ok      0
+kacchiOS> mem
+...
+Stacks: 8 / 64 slots used (4 KB each)
+...
+kacchiOS> mem
+...
+Stacks: 2 / 64 slots used (4 KB each)</pre>
+<p><b>Test:</b> <a data-ref="src/memory.c#mem_selftest"></a> (<code>"[mem] selftest passed"</code>) frees two stacks, checks that a double free is caught, and that no slot leaked. The end-to-end test also reuses pid 2 many times, which needs freed slots.</p>
+
+<h3 id="heap-dealloc">9. Heap deallocation</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/memory.c#kfree"></a>, <a data-ref="src/memory.c#release"></a>, <a data-ref="src/memory.c#kfree_all"></a>.</p>
+<p><a data-ref="src/memory.c#kfree"></a> finds the header 24 bytes before the pointer, rejects addresses outside the heap or without <a data-ref="src/memory.c#BLOCK_MAGIC"></a>, ignores a double free with a message, and otherwise calls <a data-ref="src/memory.c#release"></a>, which marks the block free and merges it with free neighbours. When a process terminates, <a data-ref="src/memory.c#kfree_all"></a> walks the block list and releases every block whose owner is that pid, so a process that forgets to free still leaks nothing.</p>
+<p><b>Demo:</b> <code>run mem</code> exits without freeing <code>c</code> (the 304-byte block owned by pid 2); the next <code>mem</code> shows it was reclaimed:</p>
+<pre data-lang="sh">Heap blocks:
+  0x0010a018       328 bytes  free
+  0x0010a178       304 bytes  pid 2
+  0x0010a2c0   1047872 bytes  free
+mem
+Heap  : 0 bytes used in 0 blocks, 1048552 bytes free in 1 blocks (largest 1048552)
+Stacks: 2 / 64 slots used (4 KB each)</pre>
+<p><b>Test:</b> <code>"Heap  : 0 bytes used in 0 blocks"</code> (the <code>mem</code> step after <code>run mem</code>).</p>
+
+<h3 id="utilities">10. Utility functions to get process-specific information</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#getpid"></a>, <a data-ref="src/process.c#process_get"></a>, <a data-ref="src/process.c#process_get_state"></a>, <a data-ref="src/process.c#process_state_name"></a>, <a data-ref="src/process.c#process_get_name"></a>, <a data-ref="src/process.c#process_get_priority"></a>, <a data-ref="src/process.c#process_set_priority"></a>, <a data-ref="src/process.c#process_count"></a>, <a data-ref="src/process.c#process_stack_ok"></a>, <a data-ref="src/process.c#process_print_table"></a>. Scheduler side: <a data-ref="src/scheduler.c#sched_get_ticks"></a>, <a data-ref="src/scheduler.c#sched_get_switches"></a>.</p>
+<p>Each getter validates the pid and returns <code>NULL</code>, <code>PR_FREE</code> or <code>SYSERR</code> for a bad one. <a data-ref="src/process.c#process_stack_ok"></a> checks the <code>0xDEADBEEF</code> canary at the bottom of the stack; <code>ps</code> shows <code>SMASHED</code> if it was overwritten. <a data-ref="src/process.c#process_set_priority"></a> also resets any aging bonus and preempts if needed.</p>
+<p><b>Demo:</b> <code>ps</code> uses <a data-ref="src/process.c#process_print_table"></a>; <code>prio</code> uses <a data-ref="src/process.c#process_set_priority"></a>; <code>stats</code> uses <a data-ref="src/process.c#process_count"></a>:</p>
+<pre data-lang="sh">kacchiOS> prio 3 25
+ok
+kacchiOS> ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+...
+3    hog             READY       25    25    294         ok      8
+kacchiOS> stats
+uptime 4.31 s, 431 ticks, 341 context switches, quantum 5, aging on, 2 processes</pre>
+<p><b>Test:</b> <code>"1    shell           CURRENT"</code> (the table printer). The getters are not tested one by one.</p>
+
+<h3 id="quantum">11. Configurable time quantum</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/scheduler.c#sched_set_quantum"></a>, <a data-ref="src/scheduler.c#sched_get_quantum"></a>, <a data-ref="src/scheduler.c#quantum_left"></a>, <a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a>.</p>
+<p>The quantum is a number of 10 ms timer ticks, 5 by default. <a data-ref="src/scheduler.c#sched_tick"></a> decrements <code>quantum_left</code> every tick and calls <a data-ref="src/scheduler.c#resched"></a> when it reaches zero; <a data-ref="src/scheduler.c#resched"></a> refills it from <code>quantum</code>. <a data-ref="src/scheduler.c#sched_set_quantum"></a> accepts 1 to 1000 ticks at run time and trims the current slice if it is now longer than the new quantum.</p>
+<p><b>Demo:</b> two hogs need 600 ticks between them. In one session with aging on, the switch counter rose from 123 to 749 (626 switches) with quantum 1, then from 749 to 827 (78 switches) with quantum 50. Both counts include about two switches per typed character, because the shell wakes for each key; that is most of the 78.</p>
+<pre data-lang="sh">kacchiOS> stats
+uptime 10.33 s, 1033 ticks, 123 context switches, quantum 5, aging on, 2 processes
+kacchiOS> quantum 1
+quantum = 1 ticks (10 ms)
+...
+kacchiOS> stats
+uptime 18.24 s, 1824 ticks, 749 context switches, quantum 1, aging on, 2 processes
+kacchiOS> quantum 50
+quantum = 50 ticks (500 ms)
+...
+kacchiOS> stats
+uptime 26.25 s, 2625 ticks, 827 context switches, quantum 50, aging on, 2 processes
+kacchiOS> quantum 1001
+quantum must be 1-1000 ticks</pre>
+<div class="callout why"><b>Aging does not cut a quantum short</b><p>A waiting process that ages past the running one does not preempt it mid-slice. During a tick, <a data-ref="src/scheduler.c#sched_tick"></a> calls <a data-ref="src/scheduler.c#sched_check_preempt"></a> only if a sleeper just woke up; a priority raised by aging counts at the next scheduling decision (quantum expiry or the running process blocking). So a quantum longer than <a data-ref="src/scheduler.h#AGING_INTERVAL"></a> still means what it says.</p></div>
+<p><b>Test:</b> <code>"quantum = 3 ticks (30 ms)"</code>. It checks the setting, not its effect on scheduling.</p>
+
+<h2 id="bonus">Bonus (10%)</h2>
+
+<h3 id="optimized-alloc">12. Optimized memory allocation</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/memory.c#kmalloc"></a> (best fit and splitting), <a data-ref="src/memory.c#release"></a> and <a data-ref="src/memory.c#merge_with_next"></a> (coalescing), <a data-ref="src/memory.c#MIN_SPLIT"></a>.</p>
+<p>Best fit scans every free block and takes the smallest one that is big enough, stopping early on an exact fit, which keeps large free blocks whole for large requests. A block is split only if the leftover can hold a 24-byte header plus at least 8 bytes, so no useless slivers are created. On free, a block merges with the next and the previous block if they are free, so freed neighbours become one large block again. Stacks use a separate pool of fixed 4 KB slots, so they never fragment the heap.</p>
+<p><b>Demo:</b> <code>b</code> (200 bytes) is freed and a 150-byte request lands exactly in its hole, not in the large free block at the end; after <code>a</code> and <code>d</code> are freed they merge into one 328-byte block (104 + 24 + 200):</p>
+<pre data-lang="sh">[mem 2] a=0x0010a018 (100)  b=0x0010a098 (200)  c=0x0010a178 (300)
+[mem 2] freed b
+[mem 2] d=0x0010a098 (150) -> best fit reused b's hole
+[mem 2] freed a and d (neighbours merge into one free block)
+...
+  0x0010a018       328 bytes  free</pre>
+<p><b>Test:</b> <code>"best fit reused b's hole"</code>; the boot self-test also checks hole reuse and that everything coalesces back into one free block.</p>
+
+<h3 id="more-states">13. Add more states</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.h#pstate_t.PR_BLOCKED"></a>, <a data-ref="src/process.h#pstate_t.PR_SLEEPING"></a> (plus <a data-ref="src/process.h#pstate_t.PR_FREE"></a> for unused slots), <a data-ref="src/scheduler.c#sleep_ticks"></a>, <a data-ref="src/process.c#receive"></a>, <a data-ref="src/serial.c#console_getc"></a>.</p>
+<p><code>BLOCKED</code> means waiting for an event: a message in <a data-ref="src/process.c#receive"></a>, or a key in <a data-ref="src/serial.c#console_getc"></a>. <code>SLEEPING</code> means waiting for a number of ticks: <a data-ref="src/scheduler.c#sleep_ticks"></a> sets <code>sleep_ticks</code> and <a data-ref="src/scheduler.c#sched_tick"></a> counts it down and makes the process <code>READY</code> at zero. Neither state is ever picked by the scheduler, so a waiting process uses no CPU.</p>
+<p><b>Demo:</b> the shell itself is <code>BLOCKED</code> between key presses. A listener waiting for a message:</p>
+<pre data-lang="sh">kacchiOS> ps
+PID  NAME            STATE       PRIO  BASE  CPU(ticks)  STACK   MSGS
+0    null            READY       0     0     947         ok      0
+1    shell           CURRENT     31    31    1           ok      0
+2    listener        BLOCKED     10    10    0           ok      0</pre>
+<p>For <code>SLEEPING</code>, see the counter transcript in item 4.</p>
+<p><b>Test:</b> <code>"[counter 2] 5"</code> (SLEEPING) and the IPC lines (BLOCKED).</p>
+
+<h3 id="ipc">14. Inter-process communication (IPC)</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/process.c#send"></a>, <a data-ref="src/process.c#receive"></a>, <a data-ref="src/process.c#try_receive"></a>, <a data-ref="src/process.h#message_t"></a>, <a data-ref="src/process.h#MSGQ_LEN"></a>.</p>
+<p>Every PCB has a circular queue of 8 messages, each a 32-bit value plus the sender's pid. <a data-ref="src/process.c#send"></a> appends to the receiver's queue and never blocks: it returns <code>SYSERR</code> if the queue is full or the pid is invalid or terminated. If the receiver was <code>BLOCKED</code>, it becomes <code>READY</code>. <a data-ref="src/process.c#receive"></a> loops: take a message with <a data-ref="src/process.c#try_receive"></a>, or block and reschedule until one arrives.</p>
+<p><b>Demo:</b></p>
+<pre data-lang="sh">kacchiOS> run ipc
+created 'consumer' pid 2 priority 10
+created 'producer' pid 3 priority 10
+kacchiOS> [producer 3] sent 1 to pid 2
+[consumer 2] got 1 from pid 3
+...
+[consumer 2] got 25 from pid 3
+[consumer 2] done
+run listener
+created 'listener' pid 2 priority 10
+kacchiOS> send 2 42
+sent
+kacchiOS> [listener 2] message 42 from pid 1</pre>
+<p>A full queue: after eight <code>send 3 …</code> to a hog that never receives, the ninth fails and <code>ps</code> shows 8 in the MSGS column:</p>
+<pre data-lang="sh">kacchiOS> send 3 15
+send failed (no such process or its queue is full)</pre>
+<p><b>Test:</b> <code>"[consumer 2] got 25 from pid 3"</code> and <code>"[listener 2] message 42 from pid 1"</code>.</p>
+
+<h3 id="aging">15. Implement aging</h3>
+<p><b>Status:</b> done. <b>Code:</b> <a data-ref="src/scheduler.c#sched_tick"></a>, <a data-ref="src/scheduler.c#resched"></a>, <a data-ref="src/scheduler.h#AGING_INTERVAL"></a>, <a data-ref="src/scheduler.h#AGING_STEP"></a>, <a data-ref="src/scheduler.h#AGING_CAP"></a>, <a data-ref="src/scheduler.c#sched_set_aging"></a>.</p>
+<p>On every tick, each <code>READY</code> process except the null process adds one to <code>wait_ticks</code>; every 10 ticks its effective priority <code>prio</code> rises by 1, up to 30. When the process is finally dispatched, <a data-ref="src/scheduler.c#resched"></a> resets <code>prio</code> to <code>base_prio</code>. Aging never preempts on its own: the raised priority is used at the next scheduling decision. A priority-2 process waiting behind a priority-20 hog reaches 20 after 18 steps (180 ticks) and then gets a turn at the hog's next quantum expiry, as the next equal-priority process in round-robin order.</p>
+<p><b>Demo:</b> <code>run aging</code> with aging on, then the same with <code>aging off</code>:</p>
+<pre data-lang="sh">aging is ON: 'low' (prio 2) competes with a CPU hog (prio 20)
+created 'hog-hi' pid 2 priority 20
+created 'low' pid 3 priority 2
+kacchiOS> [hog-hi 2] started, needs 600 ticks of CPU
+[hog-hi 2] cpu=50 ticks, uptime=1192
+[hog-hi 2] cpu=100 ticks, uptime=1242
+[hog-hi 2] cpu=150 ticks, uptime=1292
+[low 3] got the CPU at tick 1322 (round 1)
+...
+[low 3] got the CPU at tick 1507 (round 2)
+...
+[low 3] got the CPU at tick 1692 (round 3)
+[hog-hi 2] cpu=550 ticks, uptime=1707
+[hog-hi 2] done
+[low 3] done
+
+aging is OFF: 'low' (prio 2) competes with a CPU hog (prio 20)
+...
+[hog-hi 2] cpu=600 ticks, uptime=664
+[hog-hi 2] done
+[low 3] got the CPU at tick 664 (round 1)
+[low 3] got the CPU at tick 684 (round 2)
+[low 3] got the CPU at tick 704 (round 3)
+[low 3] done</pre>
+<p>With aging, <code>low</code> runs about every 185 ticks, and all three rounds come before the hog finishes. Each round, <a data-ref="src/shell.c#demo_low"></a> computes until it has been preempted once, which takes one tick here because its priority drops back to 2 when it runs. Without aging, <code>low</code> starves until the hog is done; then nobody else wants the CPU, so each round lasts its 20-tick limit and the rounds are 20 ticks apart.</p>
+<p><b>Test:</b> <code>"(round 1)"</code>, <code>"[hog-hi 2] done"</code>, and an ordering check in <a data-ref="tests/qemu_test.py#main"></a> that <code>(round 1)</code> comes before the hog finishes. The test runs <code>aging on</code> first.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="shell-commands.html">Shell commands</a>: every command, its errors, and a guided demo order.</li>
+  <li><a href="viva.html">Viva questions</a>: about 40 questions with answers.</li>
+  <li><a href="memory.html">Heap allocator</a>, <a href="stacks.html">stack allocator</a>, <a href="process.html">process manager</a>, <a href="ipc.html">message passing</a>, <a href="scheduler.html">scheduler</a>, <a href="ctxsw.html">context switch</a>.</li>
+  <li><a href="testing.html">Testing</a>: how <code>tests/qemu_test.py</code> drives QEMU.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
