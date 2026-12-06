@@ -97,5 +97,6 @@ void exception_handler(int_frame_t* f) {
     for (;;) __asm__ volatile ("cli; hlt");
 }
 void irq_handler(uint32_t irq) {
+    if (irq == 4) serial_irq();
     pic_eoi(irq);
 }

@@ -2,6 +2,8 @@
 #include "serial.h"
 #include "io.h"
 #include "interrupt.h"
+#include "process.h"
+#include "scheduler.h"
 
 #define COM1 0x3F8   /* I/O port base address for COM1 */
 
@@ -58,6 +60,51 @@ static int serial_received(void) {
 char serial_getc(void) {
     while (!serial_received());
     return inb(COM1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Interrupt-driven input                                              */
+/* ------------------------------------------------------------------ */
+
+#define RX_BUF_SIZE 128
+
+static char rx_buf[RX_BUF_SIZE];
+static uint32_t rx_head;          /* next slot the IRQ handler writes */
+static uint32_t rx_tail;          /* next slot console_getc reads */
+static pcb_t* rx_waiter;          /* process blocked in console_getc, if any */
+
+void serial_enable_rx_irq(void) {
+    outb(COM1 + 1, 0x01);         /* IER bit 0: "received data available" */
+}
+
+/* Runs inside the IRQ4 handler with interrupts disabled */
+void serial_irq(void) {
+    while (serial_received()) {
+        char c = inb(COM1);
+        uint32_t next = (rx_head + 1) % RX_BUF_SIZE;
+        if (next != rx_tail) {    /* drop the byte if the buffer is full */
+            rx_buf[rx_head] = c;
+            rx_head = next;
+        }
+    }
+    if (rx_waiter && rx_waiter->state == PR_BLOCKED) {
+        process_set_state(rx_waiter, PR_READY);
+    }
+    rx_waiter = NULL;
+}
+
+char console_getc(void) {
+    uint32_t flags = irq_save();
+    while (rx_head == rx_tail) {
+        /* Nothing typed yet: sleep in BLOCKED state instead of spinning */
+        rx_waiter = current;
+        process_set_state(current, PR_BLOCKED);
+        resched();
+    }
+    char c = rx_buf[rx_tail];
+    rx_tail = (rx_tail + 1) % RX_BUF_SIZE;
+    irq_restore(flags);
+    return c;
 }
 
 /* ------------------------------------------------------------------ */
