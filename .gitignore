@@ -4,3 +4,6 @@ diy/assets/data.js
 diy/assets/live.js
 .DS_Store
 .claude/
+*.zip
+video/demo.cast
+**/*.docx
