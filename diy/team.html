@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Who did what — kacchiOS docs</title>
+<link rel="stylesheet" href="assets/style.css">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("diy.theme")||""}catch{}</script>
+</head>
+<body>
+<article>
+<h1>Who did what</h1>
+<p class="tagline">Each member's part of kacchiOS: the checklist items they own, the code they wrote, the places in that code an examiner is likely to ask them to open, and the commits that added it.</p>
+<p class="hatnote">For each checklist item's code, demo and test see <a href="checklist.html">Checklist mapping</a>. For the questions themselves see <a href="viva.html">Viva questions</a>. The plan this page follows is <code>TEAM.md</code> in the repository root.</p>
+
+<p class="lead">Viva marks are individual, so every member owns one area and must be able to open its code and explain it without notes. The examiner can also point at any member's code and ask anyone, so every member should be able to follow the <a href="#one-tick">one-tick walk-through</a> below across all six areas. Every section has the same parts: <b>what they built</b>, <b>where you may be asked to point</b> (the lines to open, with the one sentence to say about each), <b>demo</b> and <b>commits</b>. Clicking a code reference opens it in the source browser; hovering shows the code.</p>
+
+<h2 id="summary">Summary</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Member</th><th>Area</th><th>Checklist items (number from <a href="checklist.html#summary">the summary</a>)</th><th>Files</th></tr></thead>
+<tbody>
+<tr><td><a href="#shu-vro">shu-vro</a></td><td>Interrupts and context switch</td><td>7 Context switch; the exception path of 5</td><td><code>interrupt.c/h</code>, <code>isr.S</code>, <code>ctxsw.S</code></td></tr>
+<tr><td><a href="#sadab-kibria">Sadab-Kibria</a></td><td>Heap allocator</td><td>1 (heap), 9 Heap deallocation, 12 Optimized allocation</td><td><code>memory.c</code> (heap part), <code>memory.h</code></td></tr>
+<tr><td><a href="#masrurmahin">MasrurMahin</a></td><td>Stacks; process creation and termination</td><td>1 (stack), 3 Process creation, 5 Process termination, 8 Stack deallocation</td><td><code>memory.c</code> (stack part), <code>process.c</code> (create, exit, kill, reap)</td></tr>
+<tr><td><a href="#rafiul-ovi">Rafiul-Ovi</a></td><td>Process table, states, utilities, IPC</td><td>2 Process table, 4 State transition, 10 Utility functions, 13 More states, 14 IPC</td><td><code>process.h</code>, <code>process.c</code> (table, states, utilities, send/receive)</td></tr>
+<tr><td><a href="#tanjid303">tanjid303</a></td><td>Scheduler</td><td>6 Clear policy, 11 Configurable quantum, 15 Aging</td><td><code>scheduler.c/h</code></td></tr>
+<tr><td><a href="#noushadjaman">noushadjaman</a></td><td>Console input, <code>kprintf</code>, shell, tests</td><td>The blocking console of 13; the demo and test for all 15</td><td><code>shell.c/h</code>, <code>serial.c</code> (additions), <code>string.c</code> (additions), <code>tests/qemu_test.py</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>All 15 checklist items are done (7 Must, 4 Good to have, 4 Bonus). The starter code is nobody's item: see <a href="#starter">What came with the starter code</a>.</p>
+
+<h2 id="one-tick">One timer tick through everyone's code</h2>
+<p>This is the path to know for "show me how a context switch happens". It touches four members' code in order. The register-level version is <a href="life-of-a-tick.html">Life of a timer tick</a>.</p>
+<ol>
+  <li><b>shu-vro.</b> The PIT fires IRQ 0, 100 times a second (<a data-ref="src/interrupt.h#TICK_HZ"></a>). The IRQ stub (the <a data-ref="src/isr.S#IRQ"></a> macro in <code>isr.S</code>) saves the registers with <code>pusha</code> and calls <a data-ref="src/interrupt.c#irq_handler"></a>, which acknowledges the PIC and calls <a data-ref="src/scheduler.c#sched_tick"></a>.</li>
+  <li><b>tanjid303.</b> <a data-ref="src/scheduler.c#sched_tick"></a> counts the tick, wakes sleepers, ages waiting processes, and when the quantum is used up calls <a data-ref="src/scheduler.c#resched"></a>. That picks the highest-priority READY process with <a data-ref="src/scheduler.c#pick_next"></a>.</li>
+  <li><b>Rafiul-Ovi.</b> <a data-ref="src/scheduler.c#resched"></a> moves the old process CURRENT→READY and the new one READY→CURRENT through <a data-ref="src/process.c#process_set_state"></a>, which rejects any edge not in <a data-ref="src/process.c#legal"></a>.</li>
+  <li><b>shu-vro.</b> <a data-ref="src/ctxsw.S#ctxsw"></a> saves the old stack pointer in the old PCB and loads the new one. Its <code>ret</code> continues the new process where it last stopped, or in <a data-ref="src/process.c#proc_bootstrap"></a> if it never ran (that first frame was built by MasrurMahin's <a data-ref="src/process.c#process_create"></a>).</li>
+</ol>
+<p>The other two areas join through the same calls: a key press runs <a data-ref="src/serial.c#serial_irq"></a> (noushadjaman) from IRQ 4, which makes the blocked shell READY, and then <a data-ref="src/scheduler.c#sched_check_preempt"></a> switches to it at once because it has priority 31. When a process ends, <a data-ref="src/process.c#process_reap"></a> gives its memory back through <a data-ref="src/memory.c#kfree_all"></a> (Sadab-Kibria) and <a data-ref="src/memory.c#stack_free"></a> (MasrurMahin).</p>
+
+<!-- ============================================================ -->
+<h2 id="shu-vro">shu-vro: interrupts and context switch</h2>
+<p><b>Owns:</b> checklist item 7 (Context switch) and the exception path of item 5. <b>Files:</b> <a href="source.html#src/interrupt.c"><code>src/interrupt.c</code></a>, <a href="source.html#src/interrupt.h"><code>src/interrupt.h</code></a>, <a href="source.html#src/isr.S"><code>src/isr.S</code></a>, <a href="source.html#src/ctxsw.S"><code>src/ctxsw.S</code></a>. <b>Pages to master:</b> <a href="interrupts.html">interrupts</a>, <a href="ctxsw.html">context switch</a>, <a href="life-of-a-tick.html">Life of a timer tick</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>CPU tables.</b> A flat GDT (<a data-ref="src/interrupt.c#gdt_set"></a>, loaded by <a data-ref="src/isr.S#gdt_flush"></a>) and a 48-entry IDT (<a data-ref="src/interrupt.c#idt_set"></a>, <a data-ref="src/isr.S#idt_load"></a>): 32 CPU exceptions and 16 hardware IRQs.</li>
+  <li><b>Interrupt hardware.</b> <a data-ref="src/interrupt.c#pic_remap"></a> moves the PIC's IRQs to vectors 32–47 so they don't collide with CPU exceptions; <a data-ref="src/interrupt.c#pit_init"></a> programs the timer to 100 Hz. <a data-ref="src/interrupt.c#interrupts_init"></a> does all of it at boot.</li>
+  <li><b>Entry stubs.</b> <a data-ref="src/isr.S#isr_stub_table"></a> and <a data-ref="src/isr.S#irq_stub_table"></a> are the entry points. Each IRQ stub (<a data-ref="src/isr.S#IRQ"></a>) does <code>pusha</code> and calls <code>irq_handler</code> with its number; the exception stubs push the vector and go through <a data-ref="src/isr.S#isr_common"></a> to <code>exception_handler</code>.</li>
+  <li><b>Dispatch.</b> <a data-ref="src/interrupt.c#irq_handler"></a>: IRQ 0 drives the scheduler, IRQ 4 reads the keyboard. <a data-ref="src/interrupt.c#exception_handler"></a> kills only the faulting process instead of the whole kernel.</li>
+  <li><b>Critical sections.</b> <a data-ref="src/interrupt.h#irq_save"></a> and <a data-ref="src/interrupt.h#irq_restore"></a>, used by every other member's code around shared data.</li>
+  <li><b>The switch.</b> <a data-ref="src/ctxsw.S#ctxsw"></a>: 15 instructions that swap stacks between two processes.</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/ctxsw.S#ctxsw"></a></dt><dd>"It pushes EBP, EBX, ESI, EDI and EFLAGS, saves ESP into the old PCB, loads the new PCB's ESP, pops the same five and returns into the new process." Only callee-saved registers are needed, because the C caller already treats EAX, ECX and EDX as clobbered.</dd>
+  <dt><a data-ref="src/interrupt.c#irq_handler"></a></dt><dd>"This is where preemption comes from: every timer tick calls <code>sched_tick</code>." The EOI is sent before the scheduler runs, because the switch may not return here for a long time.</dd>
+  <dt><a data-ref="src/interrupt.c#exception_handler"></a></dt><dd>"A divide by zero prints the exception, marks only that process TERMINATED and reschedules." Shown by <code>run crash</code>.</dd>
+  <dt><a data-ref="src/interrupt.c#pic_remap"></a></dt><dd>"By default the PIC uses vectors 8–15, which are CPU exceptions; we move it to 32–47."</dd>
+  <dt><a data-ref="src/interrupt.h#irq_save"></a></dt><dd>"Saves EFLAGS and disables interrupts, so a timer tick can't switch processes in the middle of a table update."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>run crash</code> (the exception kills only pid 2; the shell keeps working), then <code>stats</code> (the context-switch counter).</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>fa46e42</code> chore: move sources into src/ and prepare the repo for team work</li>
+  <li><code>90a42b6</code> feat: add shared kernel types and I/O helpers</li>
+  <li><code>659db74</code> feat(interrupt): set up GDT, IDT, PIC remap and the PIT timer</li>
+  <li><code>4c37cfa</code> feat(sched): add the context switch and the scheduler interface</li>
+  <li><code>875a51a</code> feat(interrupt): drive the scheduler from the timer and contain faults</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="sadab-kibria">Sadab-Kibria: heap allocator</h2>
+<p><b>Owns:</b> checklist items 1 (heap half), 9 (Heap deallocation) and 12 (Optimized memory allocation). <b>Files:</b> <a href="source.html#src/memory.c"><code>src/memory.c</code></a> (heap functions and the self-test), <a href="source.html#src/memory.h"><code>src/memory.h</code></a>. <b>Page to master:</b> <a href="memory.html">heap allocator</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>Layout.</b> <a data-ref="src/memory.c#memory_init"></a> puts a 1 MB heap (<a data-ref="src/memory.h#HEAP_SIZE"></a>) right after the kernel image, as one big free block.</li>
+  <li><b>Allocation.</b> <a data-ref="src/memory.c#kmalloc"></a>: rounds up to 8 bytes, picks the <em>smallest</em> free block that fits (best fit), splits off the unused tail, and records the calling pid as owner.</li>
+  <li><b>Free.</b> <a data-ref="src/memory.c#kfree"></a> checks the header magic and rejects invalid pointers and double frees; <a data-ref="src/memory.c#release"></a> merges the block with free neighbours (coalescing) using <a data-ref="src/memory.c#merge_with_next"></a>.</li>
+  <li><b>Free on exit.</b> <a data-ref="src/memory.c#kfree_all"></a> frees every block a pid owns; the reaper calls it when a process ends.</li>
+  <li><b>Reporting and testing.</b> <a data-ref="src/memory.c#mem_get_stats"></a>, <a data-ref="src/memory.c#mem_print"></a> (the <code>mem</code> command) and <a data-ref="src/memory.c#mem_selftest"></a> (runs at boot and from <code>memtest</code>).</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/memory.c#kmalloc"></a> (the loop)</dt><dd>"Best fit: keep the smallest block that is big enough; stop early on an exact fit." Then the split: only if the rest can hold a header plus 8 bytes (<code>MIN_SPLIT</code>).</dd>
+  <dt><a data-ref="src/memory.c#release"></a></dt><dd>"Coalescing: merge with the next block if free, then with the previous one, so free space never stays fragmented into neighbours." The list is doubly linked so the previous block is one pointer away.</dd>
+  <dt><a data-ref="src/memory.c#kfree"></a></dt><dd>"The magic number <code>0xC0FFEE42</code> in each header lets us ignore pointers we never handed out."</dd>
+  <dt><a data-ref="src/memory.c#kfree_all"></a></dt><dd>"Every block stores its owner pid, so a process's memory is freed even if it forgot to call <code>kfree</code>."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>run mem</code> (allocates a, b, c, frees b, then a new allocation reuses b's hole: best fit), <code>mem</code>, <code>memtest</code>.</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>6f85eff</code> feat(memory): add the memory manager interface</li>
+  <li><code>649521b</code> feat(memory): implement the kernel heap</li>
+  <li><code>d1dfed1</code> perf(memory): best-fit allocation with splitting and coalescing</li>
+  <li><code>c81c3f7</code> feat(memory): track the owning process of every heap block</li>
+  <li><code>5563ec2</code> test(memory): add an allocator self-test</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="masrurmahin">MasrurMahin: stacks, process creation and termination</h2>
+<p><b>Owns:</b> checklist items 1 (stack half), 3 (Process creation), 5 (Process termination) and 8 (Stack deallocation). <b>Files:</b> <a href="source.html#src/memory.c"><code>src/memory.c</code></a> (<code>stack_alloc</code>, <code>stack_free</code>), <a href="source.html#src/process.c"><code>src/process.c</code></a> (create, exit, kill, reap). <b>Pages to master:</b> <a href="stacks.html">stack allocator</a>, <a href="process.html">process manager</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>Stack region.</b> 64 slots of 4 KB after the heap (<a data-ref="src/memory.h#STACK_SLOTS"></a>, <a data-ref="src/memory.h#STACK_SLOT_SIZE"></a>). <a data-ref="src/memory.c#stack_alloc"></a> finds the first run of free consecutive slots; <a data-ref="src/memory.c#stack_free"></a> releases the whole run from its first slot.</li>
+  <li><b>Creation.</b> <a data-ref="src/process.c#process_create"></a>: validates the priority, reaps finished processes, takes the first FREE slot from pid 1, allocates a stack, writes a canary at the bottom, and builds the first frame that <code>ctxsw</code> will pop.</li>
+  <li><b>First run.</b> <a data-ref="src/process.c#proc_bootstrap"></a> enables interrupts, calls the entry function, and calls <code>process_exit</code> if it returns.</li>
+  <li><b>Termination.</b> <a data-ref="src/process.c#process_exit"></a> (self), <a data-ref="src/process.c#process_kill"></a> (another process). Both only mark the process TERMINATED.</li>
+  <li><b>Reaping.</b> <a data-ref="src/process.c#process_reap"></a> frees the heap blocks and stack of every TERMINATED process and returns its slot to FREE. It runs in the null process and at the start of every create.</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/process.c#process_create"></a> (the <code>*--sp</code> lines)</dt><dd>"The new stack is made to look like the process already called <code>ctxsw</code>: EFLAGS 0x002, four zero registers, then <code>proc_bootstrap</code> as the return address. So the first switch to it just works."</dd>
+  <dt><a data-ref="src/process.c#process_reap"></a></dt><dd>"Freeing is deferred: a dying process is still running on its own stack, so someone else frees it later."</dd>
+  <dt><a data-ref="src/memory.c#stack_alloc"></a></dt><dd>"<code>slot_run[start]</code> stores the run length and the rest of the run is marked <code>0xFF</code>, so <code>stack_free</code> knows how many slots to free from just the base address."</dd>
+  <dt><a data-ref="src/process.h#STACK_CANARY"></a></dt><dd>"<code>0xDEADBEEF</code> at the bottom of each stack; <code>ps</code> shows SMASHED if it gets overwritten."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>run counter</code> (created pid 2, runs to 5), <code>kill 2</code> on a running demo, then <code>ps</code> (the slot is gone after reaping) and <code>mem</code> (stack slots back to 2 of 64).</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>16d7150</code> feat(memory): add the process stack allocator</li>
+  <li><code>6d24792</code> feat(process): create and terminate processes</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="rafiul-ovi">Rafiul-Ovi: process table, states, utilities, IPC</h2>
+<p><b>Owns:</b> checklist items 2 (Process table), 4 (State transition), 10 (Utility functions), 13 (Add more states) and 14 (IPC). <b>Files:</b> <a href="source.html#src/process.h"><code>src/process.h</code></a>, <a href="source.html#src/process.c"><code>src/process.c</code></a> (everything except create/exit/kill/reap). <b>Pages to master:</b> <a href="process.html">process manager</a>, <a href="ipc.html">message passing</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>The PCB and the table.</b> <a data-ref="src/process.h#pcb_t"></a> (pid, state, name, saved SP, stack, priorities, tick counters, message queue) and <a data-ref="src/process.c#proctab"></a>, 16 entries indexed by pid. <a data-ref="src/process.c#process_init"></a> turns the boot code into pid 0.</li>
+  <li><b>Six states.</b> <a data-ref="src/process.h#pstate_t"></a>: FREE, CURRENT, READY, BLOCKED, SLEEPING, TERMINATED. BLOCKED and SLEEPING are the bonus states.</li>
+  <li><b>Checked transitions.</b> <a data-ref="src/process.c#legal"></a> is a 6×6 table of allowed edges; <a data-ref="src/process.c#process_set_state"></a> is the only place a state changes.</li>
+  <li><b>Utilities.</b> <a data-ref="src/process.c#getpid"></a>, <a data-ref="src/process.c#process_get"></a>, <a data-ref="src/process.c#process_get_state"></a>, <a data-ref="src/process.c#process_state_name"></a>, <a data-ref="src/process.c#process_get_name"></a>, <a data-ref="src/process.c#process_get_priority"></a>, <a data-ref="src/process.c#process_set_priority"></a>, <a data-ref="src/process.c#process_count"></a>, <a data-ref="src/process.c#process_stack_ok"></a>, <a data-ref="src/process.c#process_print_table"></a> (the <code>ps</code> command).</li>
+  <li><b>IPC.</b> An 8-message queue in each PCB. <a data-ref="src/process.c#send"></a> appends and wakes a BLOCKED receiver; <a data-ref="src/process.c#receive"></a> blocks until a message arrives; <a data-ref="src/process.c#try_receive"></a> never blocks.</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/process.c#legal"></a></dt><dd>"Row is the current state, column the new one; 1 means allowed. For example a BLOCKED process can only go to READY or TERMINATED, never straight to CURRENT."</dd>
+  <dt><a data-ref="src/process.c#process_set_state"></a></dt><dd>"An illegal edge prints <code>[proc] illegal transition</code> and changes nothing."</dd>
+  <dt><a data-ref="src/process.c#receive"></a></dt><dd>"No message: mark myself BLOCKED and call <code>resched</code>. The loop re-checks after waking."</dd>
+  <dt><a data-ref="src/process.c#send"></a></dt><dd>"If the receiver is BLOCKED, make it READY and let it preempt us if it has higher priority. A full queue returns SYSERR instead of blocking the sender."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>ps</code> (the table and states), <code>run listener</code> then <code>ps</code> (BLOCKED) and <code>send 2 42</code>, then <code>run ipc</code> (producer and consumer).</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>6bb3dcd</code> feat(process): add the process table, states and utility functions</li>
+  <li><code>abfaf07</code> feat(process): add inter-process communication</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="tanjid303">tanjid303: scheduler</h2>
+<p><b>Owns:</b> checklist items 6 (Clear policy), 11 (Configurable time quantum) and 15 (Aging). <b>Files:</b> <a href="source.html#src/scheduler.c"><code>src/scheduler.c</code></a>, <a href="source.html#src/scheduler.h"><code>src/scheduler.h</code></a>. <b>Page to master:</b> <a href="scheduler.html">scheduler</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>Policy.</b> Preemptive priority with round robin among equals. <a data-ref="src/scheduler.c#pick_next"></a> scans the table starting after the current pid and keeps a candidate only if strictly higher, so equal priorities take turns.</li>
+  <li><b>The decision.</b> <a data-ref="src/scheduler.c#resched"></a>: keep the current process if nobody outranks it, otherwise switch with <code>ctxsw</code>. <a data-ref="src/scheduler.c#sched_check_preempt"></a> switches at once when a higher-priority process becomes READY.</li>
+  <li><b>Per tick.</b> <a data-ref="src/scheduler.c#sched_tick"></a>: counts CPU time, wakes sleepers, ages READY processes, counts down the quantum.</li>
+  <li><b>Quantum.</b> <a data-ref="src/scheduler.c#sched_set_quantum"></a> (1–1000 ticks, default <a data-ref="src/scheduler.h#DEFAULT_QUANTUM"></a> = 5 ticks = 50 ms); the <code>quantum</code> command.</li>
+  <li><b>Aging.</b> +<a data-ref="src/scheduler.h#AGING_STEP"></a> every <a data-ref="src/scheduler.h#AGING_INTERVAL"></a> READY ticks up to <a data-ref="src/scheduler.h#AGING_CAP"></a>; reset to the base priority when the process runs. <a data-ref="src/scheduler.c#sched_set_aging"></a> turns it on and off.</li>
+  <li><b>Sleep and yield.</b> <a data-ref="src/scheduler.c#sleep_ms"></a>, <a data-ref="src/scheduler.c#sleep_ticks"></a>, <a data-ref="src/scheduler.c#yield"></a>.</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/scheduler.c#pick_next"></a></dt><dd>"Starting at <code>after + 1</code> and using strict <code>&gt;</code> is what makes it round robin among equal priorities."</dd>
+  <dt><a data-ref="src/scheduler.c#resched"></a></dt><dd>"If the current process still has the top priority it keeps the CPU with a fresh quantum; otherwise it goes back to READY and <code>ctxsw</code> runs the winner."</dd>
+  <dt><a data-ref="src/scheduler.c#sched_tick"></a> (the aging branch)</dt><dd>"A process that waits READY gains one priority level every 10 ticks, so a low-priority process eventually beats a CPU hog: no starvation."</dd>
+  <dt><a data-ref="src/scheduler.c#sched_set_quantum"></a></dt><dd>"Interrupts are off while the quantum changes; if the current slice is longer than the new quantum it is cut down."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>run hog</code> twice (equal priorities alternate), <code>quantum 2</code>, <code>aging off</code> + <code>run aging</code> (low starves), <code>aging on</code> + <code>run aging</code> (low gets turns).</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>902057c</code> feat(sched): add preemptive priority scheduling with round robin</li>
+  <li><code>0ada639</code> feat(sched): add aging and sleeping states</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="noushadjaman">noushadjaman: console input, kprintf, shell, tests</h2>
+<p><b>Owns:</b> the blocking console that item 13 uses, and the layer every item is shown through: the shell demos, <code>kprintf</code> output and the QEMU test. <b>Files:</b> <a href="source.html#src/shell.c"><code>src/shell.c</code></a>, <a href="source.html#tests/qemu_test.py"><code>tests/qemu_test.py</code></a>, the additions to <a href="source.html#src/serial.c"><code>src/serial.c</code></a> and <a href="source.html#src/string.c"><code>src/string.c</code></a>, the boot order in <a data-ref="src/kernel.c#kmain"></a>. <b>Pages to master:</b> <a href="serial.html">serial console</a>, <a href="kernel-shell.html">kmain and shell</a>, <a href="shell-commands.html">Shell commands</a>, <a href="testing.html">Testing</a>.</p>
+<h3>What they built</h3>
+<ul>
+  <li><b>Interrupt-driven input.</b> <a data-ref="src/serial.c#serial_irq"></a> (IRQ 4) copies typed bytes into a 128-byte ring buffer and wakes the waiting process. <a data-ref="src/serial.c#console_getc"></a> BLOCKs when the buffer is empty instead of busy-waiting, so idle time goes to other processes.</li>
+  <li><b>Formatted output.</b> <a data-ref="src/serial.c#kprintf"></a> with <code>%d %u %x %p %s %c</code>, width and padding; helper <a data-ref="src/serial.c#utoa"></a>.</li>
+  <li><b>String helpers.</b> <a data-ref="src/string.c#memset"></a>, <a data-ref="src/string.c#memcpy"></a>, <a data-ref="src/string.c#strncpy_safe"></a>, <a data-ref="src/string.c#atoi"></a>.</li>
+  <li><b>Shell.</b> <a data-ref="src/shell.c#shell_main"></a> (pid 1, priority 31): <a data-ref="src/shell.c#read_line"></a>, <a data-ref="src/shell.c#split"></a>, <a data-ref="src/shell.c#execute"></a>, 12 commands.</li>
+  <li><b>Demo processes.</b> <a data-ref="src/shell.c#cmd_run"></a> starts <a data-ref="src/shell.c#demo_hog"></a>, <a data-ref="src/shell.c#demo_counter"></a>, <a data-ref="src/shell.c#demo_producer"></a>/<a data-ref="src/shell.c#demo_consumer"></a>, <a data-ref="src/shell.c#demo_listener"></a>, <a data-ref="src/shell.c#demo_mem"></a>, <a data-ref="src/shell.c#demo_low"></a>, <a data-ref="src/shell.c#demo_crash"></a>: one per checklist feature.</li>
+  <li><b>End-to-end test.</b> <a data-ref="tests/qemu_test.py#main"></a> boots the kernel, types commands and checks every line in <a data-ref="tests/qemu_test.py#EXPECT"></a> (<code>make test</code>).</li>
+</ul>
+<h3>Where you may be asked to point</h3>
+<dl class="defs">
+  <dt><a data-ref="src/serial.c#console_getc"></a></dt><dd>"No key yet: the shell marks itself BLOCKED and reschedules. That is why the null process runs while you're not typing."</dd>
+  <dt><a data-ref="src/serial.c#serial_irq"></a></dt><dd>"Runs with interrupts off; drops a byte only if the ring is full; makes the waiter READY, and the IRQ code then lets it preempt."</dd>
+  <dt><a data-ref="src/shell.c#cmd_run"></a></dt><dd>"Every demo is a real process made with <code>process_create</code>; the optional second argument is its priority."</dd>
+  <dt><a data-ref="tests/qemu_test.py#EXPECT"></a></dt><dd>"Each string is output that proves one checklist item; the test fails if any is missing."</dd>
+</dl>
+<h3>Demo</h3>
+<p><code>help</code>, <code>stats</code>, then <code>make test</code> in a host terminal (prints <code>PASS</code>).</p>
+<h3>Commits</h3>
+<ul>
+  <li><code>c135fd2</code> build: pick the i686-elf toolchain when it is installed</li>
+  <li><code>f9d5746</code> feat(serial): add kprintf and the string helpers it needs</li>
+  <li><code>365a17c</code> feat(serial): read console input from an interrupt</li>
+  <li><code>545d297</code> feat(shell): add the interactive shell and its demo processes</li>
+  <li><code>9356460</code> test: add an end-to-end test that drives the kernel in QEMU</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="starter">What came with the starter code</h2>
+<p>The course starter repository (farhan-shakib/kacchiOS) gave the Multiboot entry <a data-ref="src/boot.S"></a>, the linker script <a data-ref="src/link.ld"></a>, the <a data-ref="src/Makefile"></a> with its <code>make run</code> target, the polling serial functions (<a data-ref="src/serial.c#serial_init"></a>, <a data-ref="src/serial.c#serial_putc"></a>, <a data-ref="src/serial.c#serial_getc"></a>), <a data-ref="src/io.h"></a>, <a data-ref="src/types.h"></a>, <a data-ref="src/string.c#strlen"></a>/<a data-ref="src/string.c#strcmp"></a>/<a data-ref="src/string.c#strcpy"></a> and an echo loop in <code>kmain</code>. That is shared base, not anyone's item; everything else on this page was added by the team.</p>
+
+<h2>See also</h2>
+<ul>
+  <li><a href="checklist.html">Checklist mapping</a>: each item's code, demo transcript and test, and the <a href="checklist.html#demo-video">demo video</a> plan.</li>
+  <li><a href="viva.html">Viva questions</a>, <a href="architecture.html">Architecture</a>, <a href="concepts.html">OS concepts from zero</a>.</li>
+</ul>
+</article>
+<script src="assets/data.js"></script>
+<script src="assets/live.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

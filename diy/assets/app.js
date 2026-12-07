@@ -36,6 +36,7 @@
     ]],
     ["Assignment", [
       ["checklist.html", "Checklist mapping"],
+      ["team.html", "Who did what"],
       ["viva.html", "Viva questions"],
     ]],
     ["Reference", [
